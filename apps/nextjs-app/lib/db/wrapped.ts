@@ -29,6 +29,8 @@ import {
 import { cacheLife, cacheTag } from "next/cache";
 import { creditedItemId } from "./episode-credits";
 import { getStatisticsExclusions } from "./exclusions";
+import { getWatchLedger } from "@/lib/ledger/store";
+import { dayKey } from "@/lib/ledger/engine";
 import { genresOrSeriesGenres } from "./item-genres";
 import { countWatches } from "./rewatches";
 import { type ItemSummary, itemSummaryColumns } from "./row-columns";
@@ -1092,6 +1094,16 @@ export async function getWrappedRewatchStats(
     `wrapped-rewatch-${params.serverId}-${params.userId}-${params.year}`,
   );
 
+  cacheTag(`ledger-${params.serverId}-${params.userId}`);
+  const ledger = await getWatchLedger({serverId:params.serverId,userId:params.userId});
+  const completed = ledger.watches.filter(w=>w.completed && w.accuracy==="accurate" && w.end && Number(dayKey(w.end,ledger.settings.timezone).slice(0,4))===params.year);
+  const repeated = completed.filter(w=>w.rewatch);
+  const counts = new Map<string, {watch: typeof repeated[number]; count:number; seconds:number}>();
+  for(const watch of repeated){const value=counts.get(watch.mediaKey)??{watch,count:0,seconds:0};value.count++;value.seconds+=watch.measuredSeconds+watch.estimatedSeconds;counts.set(watch.mediaKey,value);}
+  const ranked=[...counts.values()].filter(v=>v.watch.itemId).sort((a,b)=>b.count-a.count);
+  const first=ranked[0];
+  const topRewatchedItems=ranked.slice(0,5).map(({watch,count,seconds})=>({itemId:watch.itemId??"",itemName:watch.episodeTitle,itemType:watch.title.kind==="movie"?"Movie":"Episode",playCount:count+1,totalWatchTimeSeconds:seconds,primaryImageTag:null,seriesName:watch.title.kind==="movie"?null:watch.title.name,productionYear:watch.title.year??null}));
+  return {totalRewatches:repeated.length,rewatchPercentage:completed.length?Math.round(repeated.length/completed.length*100):0,topRewatchedItems,mostRewatchedItem:first?{itemId:first.watch.itemId??"",itemName:first.watch.episodeTitle,itemType:first.watch.title.kind==="movie"?"Movie":"Episode",rewatchCount:first.count,primaryImageTag:null,seriesName:first.watch.title.kind==="movie"?null:first.watch.title.name,productionYear:first.watch.title.year??null}:null};
   const { serverId, userId, year, viewerUserId } = params;
   const timezone = await getServerTimezone(serverId);
   const { start, end } = getYearDateRange(year, timezone);
