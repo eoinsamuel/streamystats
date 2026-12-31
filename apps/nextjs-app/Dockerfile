@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
 # Dependencies stage - Full Bun
-FROM oven/bun:1.4.2-alpine AS deps
+FROM oven/bun:1.4.5-alpine AS deps
 
 # Install system dependencies for native modules
 RUN apk add --no-cache libc6-compat python3 make g++ vips-dev
@@ -70,6 +70,10 @@ LABEL org.opencontainers.image.source="https://github.com/fredrikburmester/strea
 COPY --from=nextjs-builder --chown=nextjs:nodejs /app/apps/nextjs-app/.next/standalone ./
 COPY --from=nextjs-builder --chown=nextjs:nodejs /app/apps/nextjs-app/.next/static ./apps/nextjs-app/.next/static
 COPY --from=nextjs-builder --chown=nextjs:nodejs /app/apps/nextjs-app/public ./apps/nextjs-app/public
+
+# Exists in the image so a fresh volume mounted here takes the nextjs owner
+RUN mkdir -p /app/apps/nextjs-app/.next/cache/images && \
+  chown -R nextjs:nodejs /app/apps/nextjs-app/.next/cache
 
 USER nextjs
 

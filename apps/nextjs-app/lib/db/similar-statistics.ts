@@ -1,5 +1,3 @@
-"use server";
-
 import "server-only";
 
 import { db } from "@streamystats/database";
@@ -132,6 +130,7 @@ async function getRecommendations(
   viewerUserId?: string,
 ): Promise<RecommendationItem[]> {
   "use cache";
+  cacheTag("user-analytics");
   cacheLife("hours");
   cacheTag(
     `recommendations-${serverIdNum}`,
@@ -249,7 +248,10 @@ async function getUserSpecificRecommendations(
       ),
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(
       and(
         eq(sessions.serverId, serverId),
@@ -257,10 +259,11 @@ async function getUserSpecificRecommendations(
         eq(items.type, "Movie"),
         isNotNull(items.embedding),
         isNotNull(sessions.playDuration),
+        itemLibraryExclusion,
         ...sessionTimeConditions,
       ),
     )
-    .groupBy(sessions.itemId, items.id)
+    .groupBy(sessions.itemId, items.serverId, items.id)
     .having(sql`MAX(${sessions.percentComplete}) > 50`)
     .orderBy(sql`MAX(${sessions.endTime}) DESC`);
 
@@ -325,7 +328,10 @@ async function getUserSpecificRecommendations(
       ),
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(
       and(
         eq(sessions.serverId, serverId),
@@ -333,10 +339,11 @@ async function getUserSpecificRecommendations(
         eq(items.type, "Movie"),
         isNotNull(items.embedding),
         isNotNull(sessions.playDuration),
+        itemLibraryExclusion,
         ...sessionTimeConditions,
       ),
     )
-    .groupBy(sessions.itemId, items.id)
+    .groupBy(sessions.itemId, items.serverId, items.id)
     .having(sql`MAX(${sessions.percentComplete}) > 50`)
     .orderBy(desc(sql<number>`SUM(${sessions.playDuration})`))
     .limit(10);
@@ -580,8 +587,10 @@ export const getSimilarItemsForItem = async (
   serverId: string | number,
   itemId: string,
   limit = 10,
+  viewerUserId?: string,
 ): Promise<RecommendationItem[]> => {
   "use cache";
+  cacheTag("user-analytics");
   cacheLife("hours");
   cacheTag(`recommendations-${serverId}`, `recommendations-item-${itemId}`);
 
@@ -591,6 +600,10 @@ export const getSimilarItemsForItem = async (
     );
 
     const serverIdNum = Number(serverId);
+    const { itemLibraryExclusion } = await getStatisticsExclusions(
+      serverIdNum,
+      viewerUserId,
+    );
 
     // Get the target item with its embedding
     const targetItem = await db.query.items.findFirst({
@@ -602,7 +615,7 @@ export const getSimilarItemsForItem = async (
       columns: itemCardWithEmbeddingColumns,
     });
 
-    if (!targetItem || !targetItem.embedding) {
+    if (!targetItem?.embedding) {
       debugLog(`❌ Target item not found or missing embedding: ${itemId}`);
       return [];
     }
@@ -629,6 +642,7 @@ export const getSimilarItemsForItem = async (
           isNotNull(items.embedding),
           dimensionFilter,
           sql`${items.id} != ${itemId}`, // Exclude the target item itself
+          itemLibraryExclusion,
         ),
       )
       .orderBy(asc(distance))

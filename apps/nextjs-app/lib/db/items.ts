@@ -3,7 +3,6 @@ import {
   db,
   type Item,
   items,
-  type Session,
   sessions,
   type User,
   users,
@@ -22,6 +21,15 @@ import {
   sum,
 } from "drizzle-orm";
 import { getStatisticsExclusions } from "./exclusions";
+import {
+  type ItemSummary,
+  itemSummaryColumns,
+  type SessionSummary,
+  sessionSummaryColumns,
+  type UserSummary,
+  userSummaryColumns,
+} from "./row-columns";
+import { atTimezone, getServerTimezone } from "./server-time";
 
 export interface ItemStats {
   totalViews: number;
@@ -44,8 +52,8 @@ export interface ItemUserStats {
 }
 
 export interface ItemWatchHistory {
-  session: Session;
-  user: User | null;
+  session: SessionSummary;
+  user: UserSummary | null;
   watchDate: string;
   watchDuration: number;
   completionPercentage: number;
@@ -86,17 +94,19 @@ export interface ItemDetailsResponse {
  * Get comprehensive item details with statistics
  */
 export const getItemDetails = async ({
+  serverId,
   itemId,
   userId,
   viewerUserId,
 }: {
+  serverId: number;
   itemId: string;
   userId?: string;
   viewerUserId?: string;
 }): Promise<ItemDetailsResponse | null> => {
   // Get the item first
   const item = await db.query.items.findFirst({
-    where: eq(items.id, itemId),
+    where: and(eq(items.serverId, serverId), eq(items.id, itemId)),
   });
 
   if (!item) {
@@ -104,35 +114,42 @@ export const getItemDetails = async ({
   }
 
   // Check library access for restricted users (respects both server and user exclusions)
-  if (viewerUserId && item.libraryId) {
-    const { allowedLibraryIds } = await getStatisticsExclusions(
-      item.serverId,
-      viewerUserId,
-    );
-    if (
-      allowedLibraryIds !== null &&
-      !allowedLibraryIds.includes(item.libraryId)
-    ) {
-      return null;
+  if (viewerUserId !== undefined && item.libraryId) {
+    const { allowedLibraryIds, itemLibraryExclusion } =
+      await getStatisticsExclusions(item.serverId, viewerUserId);
+    if (allowedLibraryIds !== null) {
+      // The item may also be in a library other than the one it is stored under
+      const [accessibleItem] = await db
+        .select({ id: items.id })
+        .from(items)
+        .where(
+          and(
+            eq(items.serverId, serverId),
+            eq(items.id, itemId),
+            itemLibraryExclusion,
+          ),
+        )
+        .limit(1);
+      if (!accessibleItem) {
+        return null;
+      }
     }
   }
 
-  // Get basic stats
-  const totalStats = await getItemTotalStats({ itemId, userId });
-  const watchDates = await getItemWatchDates({ itemId, userId });
+  // Every number below leaves out excluded users, so they add up. Library
+  // exclusions are not applied: they hide an item from lists and totals, while
+  // its own page, opened by link, would only show misleading zeros.
+  const totalStats = await getItemTotalStats({ serverId, itemId, userId });
+  const watchDates = await getItemWatchDates({ serverId, itemId, userId });
   const completionRate = await getItemCompletionRate({
+    serverId,
     itemId,
     userId,
   });
-  const usersWatched = await getItemUserStats({
-    itemId,
-    userId,
-  });
-  const watchHistory = await getItemWatchHistory({
-    itemId,
-    userId,
-  });
+  const usersWatched = await getItemUserStats({ serverId, itemId, userId });
+  const watchHistory = await getItemWatchHistory({ serverId, itemId, userId });
   const watchCountByMonth = await getItemWatchCountByMonth({
+    serverId,
     itemId,
     userId,
   });
@@ -140,7 +157,7 @@ export const getItemDetails = async ({
   // Get episode stats if this is a series
   let episodeStats: SeriesEpisodeStats | undefined;
   if (item.type === "Series") {
-    episodeStats = await getSeriesEpisodeStats({ itemId, userId });
+    episodeStats = await getSeriesEpisodeStats({ serverId, itemId, userId });
   }
 
   return {
@@ -158,19 +175,37 @@ export const getItemDetails = async ({
 };
 
 /**
- * Get all episode IDs for a TV show
+ * Get the IDs that plays of an item are recorded under. Jellyfin only plays
+ * episodes, never a series or season itself, so those resolve to their episodes.
  */
-export const getEpisodeIdsForSeries = async ({
-  seriesId,
+export const getPlayedItemIds = async ({
+  serverId,
+  item,
 }: {
-  seriesId: string;
+  serverId: number;
+  item: Pick<Item, "id" | "type" | "seriesId">;
 }): Promise<string[]> => {
+  if (item.type !== "Series" && item.type !== "Season") {
+    return [item.id];
+  }
+
+  const conditions: SQL[] = [
+    eq(items.serverId, serverId),
+    eq(items.type, "Episode"),
+  ];
+
+  if (item.type === "Series") {
+    conditions.push(eq(items.seriesId, item.id));
+  } else {
+    conditions.push(eq(items.seasonId, item.id));
+    // seasonId has no index, seriesId does
+    if (item.seriesId) conditions.push(eq(items.seriesId, item.seriesId));
+  }
+
   const episodes = await db
-    .select({
-      id: items.id,
-    })
+    .select({ id: items.id })
     .from(items)
-    .where(and(eq(items.type, "Episode"), eq(items.seriesId, seriesId)));
+    .where(and(...conditions));
 
   return episodes.map((episode) => episode.id);
 };
@@ -181,44 +216,36 @@ export const getEpisodeIdsForSeries = async ({
  * If userId is not provided, shows global data (for all users)
  */
 export const getItemTotalStats = async ({
+  serverId,
   itemId,
   userId,
 }: {
+  serverId: number;
   itemId: string;
   userId?: string;
 }): Promise<{ total_views: number; total_watch_time: number }> => {
-  // Get the item to check if it's a TV show
+  // The item's type decides which plays count towards it
   const item = await db.query.items.findFirst({
-    where: eq(items.id, itemId),
+    where: and(eq(items.serverId, serverId), eq(items.id, itemId)),
   });
 
   if (!item) {
     return { total_views: 0, total_watch_time: 0 };
   }
 
-  let itemIdsToQuery: string[] = [itemId];
-
-  // If it's a TV show, get all episode IDs
-  if (item.type === "Series") {
-    itemIdsToQuery = await getEpisodeIdsForSeries({
-      seriesId: itemId,
-    });
-    if (itemIdsToQuery.length === 0) {
-      return { total_views: 0, total_watch_time: 0 };
-    }
+  const itemIdsToQuery = await getPlayedItemIds({ serverId, item });
+  if (itemIdsToQuery.length === 0) {
+    return { total_views: 0, total_watch_time: 0 };
   }
 
-  // Build the where condition based on whether userId is provided
-  const whereCondition = userId
-    ? and(
-        inArray(sessions.itemId, itemIdsToQuery),
-        eq(sessions.userId, userId),
-        isNotNull(sessions.playDuration),
-      )
-    : and(
-        inArray(sessions.itemId, itemIdsToQuery),
-        isNotNull(sessions.playDuration),
-      );
+  const { userExclusion } = await getStatisticsExclusions(serverId);
+  const whereCondition = and(
+    eq(sessions.serverId, serverId),
+    inArray(sessions.itemId, itemIdsToQuery),
+    isNotNull(sessions.playDuration),
+    userId ? eq(sessions.userId, userId) : undefined,
+    userExclusion,
+  );
 
   const result = await db
     .select({
@@ -240,44 +267,36 @@ export const getItemTotalStats = async ({
  * If userId is not provided, shows global data (for all users)
  */
 export const getItemWatchDates = async ({
+  serverId,
   itemId,
   userId,
 }: {
+  serverId: number;
   itemId: string;
   userId?: string;
 }): Promise<{ first_watched: string | null; last_watched: string | null }> => {
-  // Get the item to check if it's a TV show
+  // The item's type decides which plays count towards it
   const item = await db.query.items.findFirst({
-    where: eq(items.id, itemId),
+    where: and(eq(items.serverId, serverId), eq(items.id, itemId)),
   });
 
   if (!item) {
     return { first_watched: null, last_watched: null };
   }
 
-  let itemIdsToQuery: string[] = [itemId];
-
-  // If it's a TV show, get all episode IDs
-  if (item.type === "Series") {
-    itemIdsToQuery = await getEpisodeIdsForSeries({
-      seriesId: itemId,
-    });
-    if (itemIdsToQuery.length === 0) {
-      return { first_watched: null, last_watched: null };
-    }
+  const itemIdsToQuery = await getPlayedItemIds({ serverId, item });
+  if (itemIdsToQuery.length === 0) {
+    return { first_watched: null, last_watched: null };
   }
 
-  // Build the where condition based on whether userId is provided
-  const whereCondition = userId
-    ? and(
-        inArray(sessions.itemId, itemIdsToQuery),
-        eq(sessions.userId, userId),
-        isNotNull(sessions.startTime),
-      )
-    : and(
-        inArray(sessions.itemId, itemIdsToQuery),
-        isNotNull(sessions.startTime),
-      );
+  const { userExclusion } = await getStatisticsExclusions(serverId);
+  const whereCondition = and(
+    eq(sessions.serverId, serverId),
+    inArray(sessions.itemId, itemIdsToQuery),
+    isNotNull(sessions.startTime),
+    userId ? eq(sessions.userId, userId) : undefined,
+    userExclusion,
+  );
 
   const result = await db
     .select({
@@ -299,44 +318,36 @@ export const getItemWatchDates = async ({
  * If userId is not provided, shows global data (for all users)
  */
 export const getItemCompletionRate = async ({
+  serverId,
   itemId,
   userId,
 }: {
+  serverId: number;
   itemId: string;
   userId?: string;
 }): Promise<number> => {
-  // Get the item to check if it's a TV show
+  // The item's type decides which plays count towards it
   const item = await db.query.items.findFirst({
-    where: eq(items.id, itemId),
+    where: and(eq(items.serverId, serverId), eq(items.id, itemId)),
   });
 
   if (!item) {
     return 0;
   }
 
-  let itemIdsToQuery: string[] = [itemId];
-
-  // If it's a TV show, get all episode IDs
-  if (item.type === "Series") {
-    itemIdsToQuery = await getEpisodeIdsForSeries({
-      seriesId: itemId,
-    });
-    if (itemIdsToQuery.length === 0) {
-      return 0;
-    }
+  const itemIdsToQuery = await getPlayedItemIds({ serverId, item });
+  if (itemIdsToQuery.length === 0) {
+    return 0;
   }
 
-  // Build the where condition based on whether userId is provided
-  const whereCondition = userId
-    ? and(
-        inArray(sessions.itemId, itemIdsToQuery),
-        eq(sessions.userId, userId),
-        isNotNull(sessions.percentComplete),
-      )
-    : and(
-        inArray(sessions.itemId, itemIdsToQuery),
-        isNotNull(sessions.percentComplete),
-      );
+  const { userExclusion } = await getStatisticsExclusions(serverId);
+  const whereCondition = and(
+    eq(sessions.serverId, serverId),
+    inArray(sessions.itemId, itemIdsToQuery),
+    isNotNull(sessions.percentComplete),
+    userId ? eq(sessions.userId, userId) : undefined,
+    userExclusion,
+  );
 
   const result = await db
     .select({
@@ -360,11 +371,11 @@ export const getItemUserStats = async ({
 }: {
   itemId: string;
   userId?: string;
-  serverId?: number;
+  serverId: number;
 }): Promise<ItemUserStats[]> => {
-  // Get the item to check if it's a TV show
+  // The item's type decides which plays count towards it
   const item = await db.query.items.findFirst({
-    where: eq(items.id, itemId),
+    where: and(eq(items.serverId, serverId), eq(items.id, itemId)),
   });
 
   if (!item) {
@@ -376,20 +387,14 @@ export const getItemUserStats = async ({
     ? await getStatisticsExclusions(serverId)
     : { userExclusion: undefined };
 
-  let itemIdsToQuery: string[] = [itemId];
-
-  // If it's a TV show, get all episode IDs
-  if (item.type === "Series") {
-    itemIdsToQuery = await getEpisodeIdsForSeries({
-      seriesId: itemId,
-    });
-    if (itemIdsToQuery.length === 0) {
-      return [];
-    }
+  const itemIdsToQuery = await getPlayedItemIds({ serverId, item });
+  if (itemIdsToQuery.length === 0) {
+    return [];
   }
 
   // Build where conditions
   const whereConditions: SQL[] = [
+    eq(sessions.serverId, serverId),
     inArray(sessions.itemId, itemIdsToQuery),
     isNotNull(sessions.userId),
   ];
@@ -429,13 +434,14 @@ export const getItemUserStats = async ({
     .orderBy(desc(count(sessions.id)));
 
   // Map to expected format and handle missing users gracefully
-  const result = userStats.map((stat) => {
+  const result = userStats.flatMap((stat) => {
+    if (stat.userId === null) return [];
     // Create a user object - use actual user data if available, otherwise create a fallback
     const user = stat.userName
       ? {
-          id: stat.userId!,
+          id: stat.userId,
           name: stat.userName,
-          serverId: stat.userServerId!,
+          serverId: stat.userServerId ?? serverId,
           lastLoginDate: null,
           lastActivityDate: null,
           hasPassword: false,
@@ -479,7 +485,7 @@ export const getItemUserStats = async ({
           updatedAt: stat.userUpdatedAt || new Date(),
         }
       : {
-          id: stat.userId!,
+          id: stat.userId,
           name: "Unknown User",
           serverId: 0,
           lastLoginDate: null,
@@ -544,67 +550,65 @@ export const getItemUserStats = async ({
  * If userId is not provided, shows all users' history
  */
 export const getItemWatchHistory = async ({
+  serverId,
   itemId,
   userId,
   limit = 50,
 }: {
+  serverId: number;
   itemId: string;
   userId?: string;
   limit?: number;
 }): Promise<ItemWatchHistory[]> => {
-  // Get the item to check if it's a TV show
+  // The item's type decides which plays count towards it
   const item = await db.query.items.findFirst({
-    where: eq(items.id, itemId),
+    where: and(eq(items.serverId, serverId), eq(items.id, itemId)),
   });
 
   if (!item) {
     return [];
   }
 
-  let itemIdsToQuery: string[] = [itemId];
-
-  // If it's a TV show, get all episode IDs
-  if (item.type === "Series") {
-    itemIdsToQuery = await getEpisodeIdsForSeries({
-      seriesId: itemId,
-    });
-    if (itemIdsToQuery.length === 0) {
-      return [];
-    }
+  const itemIdsToQuery = await getPlayedItemIds({ serverId, item });
+  if (itemIdsToQuery.length === 0) {
+    return [];
   }
 
-  // Build where condition based on whether userId is provided
-  const whereCondition = userId
-    ? and(
-        inArray(sessions.itemId, itemIdsToQuery),
-        eq(sessions.userId, userId),
-        isNotNull(sessions.startTime),
-      )
-    : and(
-        inArray(sessions.itemId, itemIdsToQuery),
-        isNotNull(sessions.startTime),
-      );
+  const { userExclusion } = await getStatisticsExclusions(serverId);
+  const whereCondition = and(
+    eq(sessions.serverId, serverId),
+    inArray(sessions.itemId, itemIdsToQuery),
+    isNotNull(sessions.startTime),
+    userId ? eq(sessions.userId, userId) : undefined,
+    userExclusion,
+  );
 
   const sessionData = await db
-    .select()
+    .select({ sessions: sessionSummaryColumns, users: userSummaryColumns })
     .from(sessions)
     .leftJoin(users, eq(sessions.userId, users.id))
     .where(whereCondition)
     .orderBy(desc(sessions.startTime))
     .limit(limit);
 
-  return sessionData.map((row) => ({
-    session: row.sessions,
-    user: row.users,
-    watchDate: row.sessions
-      .startTime!.toISOString()
-      .replace(/\.(\d{3})Z$/, (_match, ms) => `.${ms}000Z`),
-    watchDuration: row.sessions.playDuration || 0,
-    completionPercentage: row.sessions.percentComplete || 0,
-    playMethod: row.sessions.playMethod,
-    deviceName: row.sessions.deviceName,
-    clientName: row.sessions.clientName,
-  }));
+  return sessionData.flatMap((row) => {
+    const { startTime } = row.sessions;
+    if (!startTime) return [];
+    return [
+      {
+        session: row.sessions,
+        user: row.users,
+        watchDate: startTime
+          .toISOString()
+          .replace(/\.(\d{3})Z$/, (_match, ms) => `.${ms}000Z`),
+        watchDuration: row.sessions.playDuration || 0,
+        completionPercentage: row.sessions.percentComplete || 0,
+        playMethod: row.sessions.playMethod,
+        deviceName: row.sessions.deviceName,
+        clientName: row.sessions.clientName,
+      },
+    ];
+  });
 };
 
 /**
@@ -613,49 +617,45 @@ export const getItemWatchHistory = async ({
  * If userId is not provided, fetch all data (global)
  */
 export const getItemWatchCountByMonth = async ({
+  serverId,
   itemId,
   userId,
 }: {
+  serverId: number;
   itemId: string;
   userId?: string;
 }): Promise<ItemWatchCountByMonth[]> => {
-  // Get the item to check if it's a TV show
+  // The item's type decides which plays count towards it
   const item = await db.query.items.findFirst({
-    where: eq(items.id, itemId),
+    where: and(eq(items.serverId, serverId), eq(items.id, itemId)),
   });
 
   if (!item) {
     return [];
   }
 
-  let itemIdsToQuery: string[] = [itemId];
-
-  // If it's a TV show, get all episode IDs
-  if (item.type === "Series") {
-    itemIdsToQuery = await getEpisodeIdsForSeries({
-      seriesId: itemId,
-    });
-    if (itemIdsToQuery.length === 0) {
-      return [];
-    }
+  const itemIdsToQuery = await getPlayedItemIds({ serverId, item });
+  if (itemIdsToQuery.length === 0) {
+    return [];
   }
 
-  // Build the where condition: if userId is provided, filter by user; otherwise, return all users' data
-  const whereCondition = userId
-    ? and(
-        inArray(sessions.itemId, itemIdsToQuery),
-        eq(sessions.userId, userId),
-        isNotNull(sessions.startTime),
-      )
-    : and(
-        inArray(sessions.itemId, itemIdsToQuery),
-        isNotNull(sessions.startTime),
-      );
+  const { userExclusion } = await getStatisticsExclusions(serverId);
+  const whereCondition = and(
+    eq(sessions.serverId, serverId),
+    inArray(sessions.itemId, itemIdsToQuery),
+    isNotNull(sessions.startTime),
+    userId ? eq(sessions.userId, userId) : undefined,
+    userExclusion,
+  );
 
+  const startedAt = atTimezone(
+    sessions.startTime,
+    await getServerTimezone(serverId),
+  );
   const result = await db
     .select({
-      month: sql<number>`EXTRACT(MONTH FROM ${sessions.startTime})`,
-      year: sql<number>`EXTRACT(YEAR FROM ${sessions.startTime})`,
+      month: sql<number>`EXTRACT(MONTH FROM ${startedAt})`,
+      year: sql<number>`EXTRACT(YEAR FROM ${startedAt})`,
       watch_count: count(sessions.id),
       unique_users: sql<number>`COUNT(DISTINCT ${sessions.userId})`,
       total_watch_time: sum(sessions.playDuration),
@@ -663,12 +663,12 @@ export const getItemWatchCountByMonth = async ({
     .from(sessions)
     .where(whereCondition)
     .groupBy(
-      sql`EXTRACT(MONTH FROM ${sessions.startTime})`,
-      sql`EXTRACT(YEAR FROM ${sessions.startTime})`,
+      sql`EXTRACT(MONTH FROM ${startedAt})`,
+      sql`EXTRACT(YEAR FROM ${startedAt})`,
     )
     .orderBy(
-      sql`EXTRACT(YEAR FROM ${sessions.startTime})`,
-      sql`EXTRACT(MONTH FROM ${sessions.startTime})`,
+      sql`EXTRACT(YEAR FROM ${startedAt})`,
+      sql`EXTRACT(MONTH FROM ${startedAt})`,
     );
 
   return result.map((row) => ({
@@ -686,9 +686,11 @@ export const getItemWatchCountByMonth = async ({
  * If userId is not provided, shows global data (for all users)
  */
 export const getSeriesEpisodeStats = async ({
+  serverId,
   itemId,
   userId,
 }: {
+  serverId: number;
   itemId: string;
   userId?: string;
 }): Promise<SeriesEpisodeStats> => {
@@ -702,6 +704,7 @@ export const getSeriesEpisodeStats = async ({
     .from(items)
     .where(
       and(
+        eq(items.serverId, serverId),
         eq(items.type, "Episode"),
         eq(items.seriesId, itemId),
         isNotNull(items.parentIndexNumber),
@@ -727,16 +730,14 @@ export const getSeriesEpisodeStats = async ({
   // Get watched episodes for this series
   const episodeIds = allEpisodes.map((ep) => ep.id);
 
-  const whereCondition = userId
-    ? and(
-        inArray(sessions.itemId, episodeIds),
-        eq(sessions.userId, userId),
-        isNotNull(sessions.playDuration),
-      )
-    : and(
-        inArray(sessions.itemId, episodeIds),
-        isNotNull(sessions.playDuration),
-      );
+  const { userExclusion } = await getStatisticsExclusions(serverId);
+  const whereCondition = and(
+    eq(sessions.serverId, serverId),
+    inArray(sessions.itemId, episodeIds),
+    isNotNull(sessions.playDuration),
+    userId ? eq(sessions.userId, userId) : undefined,
+    userExclusion,
+  );
 
   const watchedEpisodeIds = await db
     .selectDistinct({
@@ -769,38 +770,47 @@ export const getSeriesEpisodeStats = async ({
 
 export interface SeasonEpisode {
   seasonNumber: number;
-  episodes: Item[];
+  episodes: ItemSummary[];
 }
 
 /**
  * Get all seasons and episodes for a series, grouped by season
  */
 export const getSeasonsAndEpisodes = async ({
+  serverId,
   seriesId,
+  includeDeleted = false,
 }: {
+  serverId: number;
   seriesId: string;
+  includeDeleted?: boolean;
 }): Promise<SeasonEpisode[]> => {
+  const conditions: SQL[] = [
+    eq(items.serverId, serverId),
+    eq(items.type, "Episode"),
+    eq(items.seriesId, seriesId),
+    isNotNull(items.parentIndexNumber),
+    isNotNull(items.indexNumber),
+  ];
+  // Replacing an episode's file in Jellyfin gives it a new item id and
+  // soft-deletes the old one, which would otherwise sit next to its
+  // replacement in the season.
+  if (!includeDeleted) conditions.push(isNull(items.deletedAt));
+
   const allEpisodes = await db
-    .select()
+    .select(itemSummaryColumns)
     .from(items)
-    .where(
-      and(
-        eq(items.type, "Episode"),
-        eq(items.seriesId, seriesId),
-        isNotNull(items.parentIndexNumber),
-        isNotNull(items.indexNumber),
-      ),
-    )
+    .where(and(...conditions))
     .orderBy(asc(items.parentIndexNumber), asc(items.indexNumber));
 
-  const seasonMap = new Map<number, Item[]>();
+  const seasonMap = new Map<number, ItemSummary[]>();
 
   for (const episode of allEpisodes) {
-    const seasonNum = episode.parentIndexNumber!;
-    if (!seasonMap.has(seasonNum)) {
-      seasonMap.set(seasonNum, []);
-    }
-    seasonMap.get(seasonNum)!.push(episode);
+    const seasonNum = episode.parentIndexNumber;
+    if (seasonNum === null) continue;
+    const season = seasonMap.get(seasonNum);
+    if (season) season.push(episode);
+    else seasonMap.set(seasonNum, [episode]);
   }
 
   const seasons: SeasonEpisode[] = Array.from(seasonMap.entries())
@@ -826,7 +836,7 @@ export interface SeasonProgress {
 }
 
 export interface AlmostDoneSeries {
-  series: Item;
+  series: ItemSummary;
   totalEpisodes: number;
   watchedEpisodes: number;
   percentComplete: number;
@@ -865,11 +875,15 @@ export const getAlmostDoneSeries = async ({
       seriesId: items.seriesId,
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(
       and(
         eq(sessions.serverId, serverIdNum),
         eq(sessions.userId, userId),
+        eq(items.serverId, serverIdNum),
         eq(items.type, "Episode"),
         isNotNull(items.seriesId),
         isNull(items.deletedAt),
@@ -1016,11 +1030,17 @@ export const getAlmostDoneSeries = async ({
   // Step 8: Fetch series metadata
   const seriesIdsToFetch = limitedProgress.map((p) => p.seriesId);
   const seriesItems = await db
-    .select()
+    .select(itemSummaryColumns)
     .from(items)
-    .where(and(eq(items.type, "Series"), inArray(items.id, seriesIdsToFetch)));
+    .where(
+      and(
+        eq(items.serverId, serverIdNum),
+        eq(items.type, "Series"),
+        inArray(items.id, seriesIdsToFetch),
+      ),
+    );
 
-  const seriesMap = new Map<string, Item>();
+  const seriesMap = new Map<string, ItemSummary>();
   for (const series of seriesItems) {
     seriesMap.set(series.id, series);
   }

@@ -1,7 +1,9 @@
-"use server";
+import "server-only";
+import { getMergedUserTarget } from "@streamystats/database";
 
 import { type JWTPayload, jwtVerify, SignJWT } from "jose";
 import { cookies } from "next/headers";
+import { cache } from "react";
 import { shouldUseSecureCookies } from "@/lib/secure-cookies";
 
 function getSessionSecret(): Uint8Array {
@@ -76,20 +78,36 @@ export async function getSession(): Promise<SessionUser | null> {
     return null;
   }
 
-  try {
-    const { payload } = await jwtVerify<SessionPayload>(token, SECRET);
-
-    return {
-      id: payload.id,
-      name: payload.name,
-      serverId: payload.serverId,
-      isAdmin: payload.isAdmin,
-    };
-  } catch {
-    // Invalid signature, expired, or malformed token
-    return null;
-  }
+  return readSession(token);
 }
+
+// A page render calls getSession from many components; verifying the token
+// and checking for a user merge once per request is enough. React's cache
+// lasts for one server request, so a merge or sign-out shows on the next one.
+const readSession = cache(
+  async (token: string): Promise<SessionUser | null> => {
+    try {
+      const { payload } = await jwtVerify<SessionPayload>(token, SECRET);
+      if (
+        await getMergedUserTarget({
+          serverId: payload.serverId,
+          userId: payload.id,
+        })
+      )
+        return null;
+
+      return {
+        id: payload.id,
+        name: payload.name,
+        serverId: payload.serverId,
+        isAdmin: payload.isAdmin,
+      };
+    } catch {
+      // Invalid signature, expired, or malformed token
+      return null;
+    }
+  },
+);
 
 /**
  * Destroys the session by removing all auth-related cookies.

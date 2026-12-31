@@ -1,5 +1,3 @@
-"use server";
-
 import "server-only";
 
 import { db, items, sessions, type User, users } from "@streamystats/database";
@@ -17,10 +15,18 @@ import {
 import { cookies } from "next/headers";
 import { jellyfinHeaders } from "@/lib/jellyfin-auth";
 import { getInternalUrl } from "../server-url";
-import { destroySession, getSession } from "../session";
+import { getSession } from "../session";
+import {
+  mapWatchTimePerWeekDayByType,
+  type WatchTimePerWeekDayByType,
+} from "../watch-time-per-week-day";
 import { getStatisticsExclusions } from "./exclusions";
 import { isBetterDisplayName, normalizeGenre } from "./genres";
+import { genresOrSeriesGenres } from "./item-genres";
 import { getServer } from "./server";
+import { atTimezone, getServerTimezone } from "./server-time";
+import { toSessionDateRange } from "./session-date-range";
+import { emptyUserWatchStats, mergeUserWatchStats } from "./user-watch-stats";
 
 interface JellyfinUser {
   Id: string;
@@ -69,27 +75,44 @@ export const getUsers = async ({
   });
 };
 
+export interface SignedInJellyfinUser {
+  Id: string;
+  Name: string;
+  Policy: {
+    IsAdministrator: boolean;
+    EnableAllFolders?: boolean;
+    EnabledFolders?: string[];
+  };
+}
+
+/**
+ * Store someone who signs in before the user sync has seen them. Without it a
+ * new user has no known libraries, so every list would be empty, and some
+ * cached that way for an hour. The sync fills in the rest and keeps it current.
+ */
+export const addUserOnSignIn = async ({
+  serverId,
+  user,
+}: {
+  serverId: number;
+  user: SignedInJellyfinUser;
+}): Promise<void> => {
+  await db
+    .insert(users)
+    .values({
+      id: user.Id,
+      name: user.Name,
+      serverId,
+      isAdministrator: user.Policy.IsAdministrator,
+      enableAllFolders: user.Policy.EnableAllFolders ?? false,
+      enabledFolders: user.Policy.EnabledFolders ?? [],
+    })
+    .onConflictDoNothing();
+};
+
 export interface WatchTimePerWeekDay {
   day: string;
   watchTime: number;
-}
-
-function getStartDateConstraint(startDate?: string) {
-  if (!startDate) return undefined;
-  const start = new Date(startDate);
-  if (!startDate.includes("T")) {
-    start.setHours(0, 0, 0, 0);
-  }
-  return start;
-}
-
-function getEndDateConstraint(endDate?: string) {
-  if (!endDate) return undefined;
-  const end = new Date(endDate);
-  if (!endDate.includes("T")) {
-    end.setHours(23, 59, 59, 999);
-  }
-  return end;
 }
 
 export const getWatchTimePerWeekDay = async ({
@@ -105,8 +128,9 @@ export const getWatchTimePerWeekDay = async ({
   endDate?: string;
   viewerUserId?: string;
 }): Promise<WatchTimePerWeekDay[]> => {
-  const start = getStartDateConstraint(startDate);
-  const end = getEndDateConstraint(endDate);
+  const timezone = await getServerTimezone(serverId);
+  const { start, end } = toSessionDateRange({ startDate, endDate, timezone });
+  const startedAt = atTimezone(sessions.startTime, timezone);
 
   // Get exclusion settings
   const { userExclusion, itemLibraryExclusion } = await getStatisticsExclusions(
@@ -137,15 +161,16 @@ export const getWatchTimePerWeekDay = async ({
   // Use SQL GROUP BY for aggregation instead of fetching all rows
   const result = await db
     .select({
-      weekDay: sql<string>`TRIM(TO_CHAR(${sessions.startTime}, 'Day'))`.as(
-        "weekDay",
-      ),
+      weekDay: sql<string>`TRIM(TO_CHAR(${startedAt}, 'Day'))`.as("weekDay"),
       watchTime: sum(sessions.playDuration).as("watchTime"),
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .leftJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(and(...whereConditions))
-    .groupBy(sql`TRIM(TO_CHAR(${sessions.startTime}, 'Day'))`);
+    .groupBy(sql`TRIM(TO_CHAR(${startedAt}, 'Day'))`);
 
   // Convert to map for easy lookup
   const resultMap: Record<string, number> = {};
@@ -172,6 +197,62 @@ export const getWatchTimePerWeekDay = async ({
   }));
 };
 
+export const getWatchTimePerWeekDayByType = async ({
+  serverId,
+  userId,
+  startDate,
+  endDate,
+  viewerUserId,
+}: {
+  serverId: string | number;
+  userId?: string | number;
+  startDate?: string;
+  endDate?: string;
+  viewerUserId?: string;
+}): Promise<WatchTimePerWeekDayByType[]> => {
+  const timezone = await getServerTimezone(serverId);
+  const { start, end } = toSessionDateRange({ startDate, endDate, timezone });
+  const startedAt = atTimezone(sessions.startTime, timezone);
+
+  const { userExclusion, itemLibraryExclusion } = await getStatisticsExclusions(
+    Number(serverId),
+    viewerUserId,
+  );
+
+  const whereConditions: SQL[] = [eq(sessions.serverId, Number(serverId))];
+  if (userId !== undefined) {
+    whereConditions.push(eq(sessions.userId, String(userId)));
+  }
+  if (start) {
+    whereConditions.push(gte(sessions.startTime, start));
+  }
+  if (end) {
+    whereConditions.push(lte(sessions.startTime, end));
+  }
+  if (userExclusion) {
+    whereConditions.push(userExclusion);
+  }
+  if (itemLibraryExclusion) {
+    whereConditions.push(itemLibraryExclusion);
+  }
+
+  const result = await db
+    .select({
+      weekDay: sql<string>`TRIM(TO_CHAR(${startedAt}, 'Day'))`.as("weekDay"),
+      itemType: items.type,
+      watchTime: sum(sessions.playDuration).as("watchTime"),
+    })
+    .from(sessions)
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
+    .where(and(...whereConditions))
+    .groupBy(sql`TRIM(TO_CHAR(${startedAt}, 'Day'))`, items.type);
+
+  return mapWatchTimePerWeekDayByType(result);
+};
+
 export interface WatchTimePerHour {
   hour: number;
   watchTime: number;
@@ -190,8 +271,9 @@ export const getWatchTimePerHour = async ({
   endDate?: string;
   viewerUserId?: string;
 }): Promise<WatchTimePerHour[]> => {
-  const start = getStartDateConstraint(startDate);
-  const end = getEndDateConstraint(endDate);
+  const timezone = await getServerTimezone(serverId);
+  const { start, end } = toSessionDateRange({ startDate, endDate, timezone });
+  const startedAt = atTimezone(sessions.startTime, timezone);
 
   // Get exclusion settings
   const { userExclusion, itemLibraryExclusion } = await getStatisticsExclusions(
@@ -222,14 +304,17 @@ export const getWatchTimePerHour = async ({
   // Use SQL GROUP BY for aggregation instead of fetching all rows
   const result = await db
     .select({
-      hour: sql<number>`EXTRACT(HOUR FROM ${sessions.startTime})`.as("hour"),
+      hour: sql<number>`EXTRACT(HOUR FROM ${startedAt})`.as("hour"),
       watchTime: sum(sessions.playDuration).as("watchTime"),
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .leftJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(and(...whereConditions))
-    .groupBy(sql`EXTRACT(HOUR FROM ${sessions.startTime})`)
-    .orderBy(sql`EXTRACT(HOUR FROM ${sessions.startTime})`);
+    .groupBy(sql`EXTRACT(HOUR FROM ${startedAt})`)
+    .orderBy(sql`EXTRACT(HOUR FROM ${startedAt})`);
 
   return result.map((row) => ({
     hour: Number(row.hour),
@@ -250,8 +335,8 @@ export const getTotalWatchTime = async ({
   endDate?: string;
   viewerUserId?: string;
 }): Promise<number> => {
-  const start = getStartDateConstraint(startDate);
-  const end = getEndDateConstraint(endDate);
+  const timezone = await getServerTimezone(serverId);
+  const { start, end } = toSessionDateRange({ startDate, endDate, timezone });
 
   // Get exclusion settings
   const { userExclusion, itemLibraryExclusion } = await getStatisticsExclusions(
@@ -284,7 +369,10 @@ export const getTotalWatchTime = async ({
       playDuration: sum(sessions.playDuration),
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .leftJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(and(...whereConditions));
 
   return Number(result[0]?.playDuration || 0);
@@ -295,8 +383,10 @@ interface UserWithWatchTime {
 }
 
 export const getTotalWatchTimeForUsers = async ({
+  serverId,
   userIds,
 }: {
+  serverId: string | number;
   userIds: string[] | number[];
 }): Promise<UserWithWatchTime> => {
   if (userIds.length === 0) {
@@ -304,6 +394,9 @@ export const getTotalWatchTimeForUsers = async ({
   }
 
   const stringUserIds = userIds.map((id) => String(id));
+  const { userExclusion, itemLibraryExclusion } = await getStatisticsExclusions(
+    Number(serverId),
+  );
 
   const results = await db
     .select({
@@ -311,7 +404,18 @@ export const getTotalWatchTimeForUsers = async ({
       totalWatchTime: sum(sessions.playDuration),
     })
     .from(sessions)
-    .where(inArray(sessions.userId, stringUserIds))
+    .leftJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
+    .where(
+      and(
+        eq(sessions.serverId, Number(serverId)),
+        inArray(sessions.userId, stringUserIds),
+        userExclusion,
+        itemLibraryExclusion,
+      ),
+    )
     .groupBy(sessions.userId);
 
   const watchTimeMap: UserWithWatchTime = {};
@@ -351,10 +455,14 @@ export const getUserActivityPerDay = async ({
     viewerUserId,
   );
 
-  const whereConditions: SQL[] = [
+  const timezone = await getServerTimezone(serverId);
+  const startedAt = atTimezone(sessions.startTime, timezone);
+  const { start, end } = toSessionDateRange({ startDate, endDate, timezone });
+
+  const whereConditions: (SQL | undefined)[] = [
     eq(sessions.serverId, Number(serverId)),
-    gte(sessions.startTime, new Date(startDate)),
-    lte(sessions.startTime, new Date(endDate)),
+    start && gte(sessions.startTime, start),
+    end && lte(sessions.startTime, end),
   ];
 
   // Add exclusion filters
@@ -365,7 +473,7 @@ export const getUserActivityPerDay = async ({
   // Get sessions with date and user information
   const sessionData = await db
     .select({
-      date: sql<string>`DATE(${sessions.startTime})`.as("date"),
+      date: sql<string>`DATE(${startedAt})`.as("date"),
       userId: sessions.userId,
     })
     .from(sessions)
@@ -390,10 +498,6 @@ export const getUserActivityPerDay = async ({
   }
 
   return activityMap;
-};
-
-export const logout = async (): Promise<void> => {
-  await destroySession();
 };
 
 /**
@@ -438,7 +542,8 @@ export const isUserAdmin = async (
  */
 export const getViewerUserId = async (): Promise<string | undefined> => {
   const session = await getSession();
-  if (!session) return undefined;
+  // Undefined would mean unrestricted, so nobody is a user without libraries.
+  if (!session) return "";
   return session.isAdmin ? undefined : session.id;
 };
 
@@ -517,15 +622,15 @@ export const getUserStatsSummaryForServer = async ({
     isNotNull(sessions.startTime),
   ];
 
-  if (startDate) {
-    const start = new Date(startDate);
-    start.setHours(0, 0, 0, 0);
+  const { start, end } = toSessionDateRange({
+    startDate,
+    endDate,
+    timezone: await getServerTimezone(serverId),
+  });
+  if (start) {
     whereConditions.push(gte(sessions.startTime, start));
   }
-
-  if (endDate) {
-    const end = new Date(endDate);
-    end.setHours(23, 59, 59, 999);
+  if (end) {
     whereConditions.push(lte(sessions.startTime, end));
   }
 
@@ -555,7 +660,10 @@ export const getUserStatsSummaryForServer = async ({
     .leftJoin(users, eq(sessions.userId, users.id));
 
   if (needsItemJoin) {
-    query = query.innerJoin(items, eq(sessions.itemId, items.id));
+    query = query.innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    );
 
     if (needsItemTypeFilter) {
       if (itemType === "Series") {
@@ -645,63 +753,116 @@ export const getUserWatchStats = async ({
     throw new Error("userId is required for getUserWatchStats");
   }
 
-  const [totalWatchTime, userSessions] = await Promise.all([
-    getTotalWatchTime({ serverId, userId }),
-    db
-      .select({
-        playDuration: sessions.playDuration,
-        startTime: sessions.startTime,
-      })
-      .from(sessions)
-      .where(
-        and(
-          eq(sessions.userId, userId),
-          eq(sessions.serverId, Number(serverId)),
-        ),
-      )
-      .orderBy(sessions.startTime),
-  ]);
+  const statsByUser = await getWatchStatsByUser({ serverId, userId });
+  return statsByUser.get(userId) ?? emptyUserWatchStats();
+};
 
-  // Calculate longest streak (consecutive days with activity)
-  let longestStreak = 0;
-  let currentStreak = 0;
-  let lastDate: string | null = null;
+/**
+ * Watch stats for every user of a server (or one user) in two set-based
+ * queries, instead of a total-watch-time query plus a fetch of each user's
+ * whole session history per user.
+ *
+ * Semantics match the old per-user code: watch time honours the statistics
+ * exclusions, plays count sessions with a positive play duration, and the
+ * longest streak counts consecutive days, in the server's time zone, with
+ * such a session.
+ */
+const getWatchStatsByUser = async ({
+  serverId,
+  userId,
+}: {
+  serverId: string | number;
+  userId?: string;
+}): Promise<Map<string, UserWatchStats>> => {
+  const id = Number(serverId);
+  const [{ userExclusion, itemLibraryExclusion }, timezone] = await Promise.all(
+    [getStatisticsExclusions(id), getServerTimezone(id)],
+  );
 
-  for (const session of userSessions) {
-    if (session.startTime && session.playDuration && session.playDuration > 0) {
-      const currentDate = session.startTime.toISOString().split("T")[0];
-
-      if (lastDate) {
-        const daysDiff = Math.floor(
-          (new Date(currentDate).getTime() - new Date(lastDate).getTime()) /
-            (1000 * 60 * 60 * 24),
-        );
-
-        if (daysDiff === 1) {
-          currentStreak++;
-        } else if (daysDiff > 1) {
-          longestStreak = Math.max(longestStreak, currentStreak);
-          currentStreak = 1;
-        }
-        // If daysDiff === 0, we're still on the same day, don't change streak
-      } else {
-        currentStreak = 1;
-      }
-
-      lastDate = currentDate;
-    }
+  const watchTimeConditions: SQL[] = [eq(sessions.serverId, id)];
+  if (userId !== undefined) {
+    watchTimeConditions.push(eq(sessions.userId, userId));
+  }
+  if (userExclusion) {
+    watchTimeConditions.push(userExclusion);
+  }
+  if (itemLibraryExclusion) {
+    watchTimeConditions.push(itemLibraryExclusion);
   }
 
-  longestStreak = Math.max(longestStreak, currentStreak);
+  const userFilter =
+    userId !== undefined ? sql`AND s.user_id = ${userId}` : sql``;
 
-  return {
-    total_watch_time: totalWatchTime,
-    total_plays: userSessions.filter(
-      (s: { playDuration: number | null }) =>
-        s.playDuration && s.playDuration > 0,
-    ).length,
-    longest_streak: longestStreak, // Return the number of days directly
-  };
+  const [watchTimeRows, activityRows] = await Promise.all([
+    db
+      .select({
+        userId: sessions.userId,
+        totalWatchTime: sum(sessions.playDuration),
+      })
+      .from(sessions)
+      .leftJoin(
+        items,
+        and(
+          eq(sessions.itemId, items.id),
+          eq(sessions.serverId, items.serverId),
+        ),
+      )
+      .where(and(...watchTimeConditions))
+      .groupBy(sessions.userId),
+    db.execute<{
+      user_id: string;
+      total_plays: number | string;
+      longest_streak: number | string | null;
+    }>(sql`
+      WITH played AS (
+        SELECT s.user_id, s.start_time
+        FROM sessions s
+        WHERE s.server_id = ${id}
+          AND s.play_duration > 0
+          AND s.user_id IS NOT NULL
+          ${userFilter}
+      ),
+      days AS (
+        SELECT DISTINCT user_id, ${atTimezone(sql`start_time`, timezone)}::date AS day
+        FROM played
+        WHERE start_time IS NOT NULL
+      ),
+      islands AS (
+        SELECT user_id,
+          day - (ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY day))::int AS island
+        FROM days
+      ),
+      streaks AS (
+        SELECT user_id, MAX(island_days) AS longest_streak
+        FROM (
+          SELECT user_id, island, COUNT(*) AS island_days
+          FROM islands
+          GROUP BY user_id, island
+        ) runs
+        GROUP BY user_id
+      ),
+      plays AS (
+        SELECT user_id, COUNT(*) AS total_plays
+        FROM played
+        GROUP BY user_id
+      )
+      SELECT plays.user_id, plays.total_plays, streaks.longest_streak
+      FROM plays
+      LEFT JOIN streaks ON streaks.user_id = plays.user_id
+    `),
+  ]);
+
+  return mergeUserWatchStats({
+    watchTime: watchTimeRows.map((row) => ({
+      userId: row.userId,
+      totalWatchTime: Number(row.totalWatchTime || 0),
+    })),
+    activity: Array.from(activityRows, (row) => ({
+      userId: row.user_id,
+      totalPlays: Number(row.total_plays || 0),
+      longestStreak: Number(row.longest_streak || 0),
+    })),
+  });
 };
 
 export const getUsersWithStats = async ({
@@ -709,19 +870,19 @@ export const getUsersWithStats = async ({
 }: {
   serverId: string | number;
 }): Promise<UserWithStats[]> => {
-  const users = await getUsers({ serverId });
+  const [allUsers, statsByUser] = await Promise.all([
+    getUsers({ serverId }),
+    getWatchStatsByUser({ serverId }),
+  ]);
 
-  // Get watch stats for all users in parallel
-  const userStatsPromises = users.map(async (user) => {
-    const watchStats = await getUserWatchStats({ serverId, userId: user.id });
+  return allUsers.map((user) => {
+    const watchStats = statsByUser.get(user.id) ?? emptyUserWatchStats();
     return {
       ...user,
       watch_stats: watchStats,
       longest_streak: watchStats.longest_streak,
     };
   });
-
-  return Promise.all(userStatsPromises);
 };
 
 export interface GenreStat {
@@ -733,22 +894,33 @@ export interface GenreStat {
 export const getUserGenreStats = async ({
   userId,
   serverId,
+  viewerUserId,
 }: {
   userId: string;
   serverId: string | number;
+  viewerUserId?: string;
 }): Promise<GenreStat[]> => {
+  const { itemLibraryExclusion } = await getStatisticsExclusions(
+    Number(serverId),
+    viewerUserId,
+  );
+
   const sessionItems = await db
     .select({
       playDuration: sessions.playDuration,
-      genres: items.genres,
+      genres: genresOrSeriesGenres,
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(
       and(
         eq(sessions.userId, userId),
         eq(sessions.serverId, Number(serverId)),
         inArray(items.type, ["Movie", "Episode", "Series"]),
+        itemLibraryExclusion,
       ),
     );
 

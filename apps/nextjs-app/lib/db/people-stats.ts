@@ -17,7 +17,8 @@ import {
   type SQL,
   sum,
 } from "drizzle-orm";
-import { cacheLife } from "next/cache";
+import { cacheLife, cacheTag } from "next/cache";
+import { creditedItemId } from "./episode-credits";
 import { getStatisticsExclusions } from "./exclusions";
 
 export interface PersonStats {
@@ -61,13 +62,18 @@ export async function getTopPeopleByLibraryPresence(
   personType: "Actor" | "Director",
   mediaType: MediaTypeFilter,
   limit = 20,
+  viewerUserId?: string,
 ): Promise<PersonLibraryStats[]> {
   "use cache";
+  cacheTag("user-analytics");
   cacheLife("hours");
 
   const serverIdNum = Number(serverId);
 
-  const { itemLibraryExclusion } = await getStatisticsExclusions(serverId);
+  const { itemLibraryExclusion } = await getStatisticsExclusions(
+    serverId,
+    viewerUserId,
+  );
 
   const results: PersonLibraryStats[] = [];
 
@@ -91,7 +97,13 @@ export async function getTopPeopleByLibraryPresence(
         itemCount: countDistinct(items.id).as("itemCount"),
       })
       .from(items)
-      .innerJoin(itemPeople, eq(items.id, itemPeople.itemId))
+      .innerJoin(
+        itemPeople,
+        and(
+          eq(items.id, itemPeople.itemId),
+          eq(items.serverId, itemPeople.serverId),
+        ),
+      )
       .innerJoin(
         people,
         and(
@@ -135,7 +147,13 @@ export async function getTopPeopleByLibraryPresence(
         itemCount: countDistinct(items.id).as("itemCount"),
       })
       .from(items)
-      .innerJoin(itemPeople, eq(items.id, itemPeople.itemId))
+      .innerJoin(
+        itemPeople,
+        and(
+          eq(items.id, itemPeople.itemId),
+          eq(items.serverId, itemPeople.serverId),
+        ),
+      )
       .innerJoin(
         people,
         and(
@@ -183,20 +201,24 @@ export async function getTopPeopleByLibraryPresence(
  * Get top people (actors or directors) by total watch time.
  *
  * For Movies: sessions → items (Movie) → item_people → people
- * For Series: sessions → items (Episode) → item_people (on seriesId) → people
+ * For Series: sessions → items (Episode) → item_people (see creditedItemId) → people
  */
 export async function getTopPeopleByWatchTime(
   serverId: string | number,
   personType: "Actor" | "Director",
   mediaType: MediaTypeFilter,
   limit = 20,
+  viewerUserId?: string,
 ): Promise<PersonStats[]> {
   "use cache";
+  cacheTag("user-analytics");
   cacheLife("hours");
   const serverIdNum = Number(serverId);
 
-  const { userExclusion, itemLibraryExclusion } =
-    await getStatisticsExclusions(serverId);
+  const { userExclusion, itemLibraryExclusion } = await getStatisticsExclusions(
+    serverId,
+    viewerUserId,
+  );
 
   const results: PersonStats[] = [];
 
@@ -226,8 +248,20 @@ export async function getTopPeopleByWatchTime(
         itemCount: countDistinct(items.id).as("itemCount"),
       })
       .from(sessions)
-      .innerJoin(items, eq(sessions.itemId, items.id))
-      .innerJoin(itemPeople, eq(items.id, itemPeople.itemId))
+      .innerJoin(
+        items,
+        and(
+          eq(sessions.itemId, items.id),
+          eq(sessions.serverId, items.serverId),
+        ),
+      )
+      .innerJoin(
+        itemPeople,
+        and(
+          eq(items.id, itemPeople.itemId),
+          eq(items.serverId, itemPeople.serverId),
+        ),
+      )
       .innerJoin(
         people,
         and(
@@ -270,7 +304,6 @@ export async function getTopPeopleByWatchTime(
       seriesConditions.push(itemLibraryExclusion);
     }
 
-    // For series: join item_people on the seriesId (cast is on Series, not Episode)
     const seriesStats = await db
       .select({
         personId: people.id,
@@ -281,8 +314,20 @@ export async function getTopPeopleByWatchTime(
         itemCount: countDistinct(items.seriesId).as("itemCount"),
       })
       .from(sessions)
-      .innerJoin(items, eq(sessions.itemId, items.id))
-      .innerJoin(itemPeople, eq(items.seriesId, itemPeople.itemId))
+      .innerJoin(
+        items,
+        and(
+          eq(sessions.itemId, items.id),
+          eq(sessions.serverId, items.serverId),
+        ),
+      )
+      .innerJoin(
+        itemPeople,
+        and(
+          eq(itemPeople.itemId, creditedItemId),
+          eq(items.serverId, itemPeople.serverId),
+        ),
+      )
       .innerJoin(
         people,
         and(
@@ -344,14 +389,18 @@ export async function getTopPeopleByPlayCount(
   mediaType: MediaTypeFilter,
   limit = 20,
   sortBy: PlayCountSortBy = "titleCount",
+  viewerUserId?: string,
 ): Promise<PersonStats[]> {
   "use cache";
+  cacheTag("user-analytics");
   cacheLife("hours");
 
   const serverIdNum = Number(serverId);
 
-  const { userExclusion, itemLibraryExclusion } =
-    await getStatisticsExclusions(serverId);
+  const { userExclusion, itemLibraryExclusion } = await getStatisticsExclusions(
+    serverId,
+    viewerUserId,
+  );
 
   const results: PersonStats[] = [];
 
@@ -381,8 +430,20 @@ export async function getTopPeopleByPlayCount(
         itemCount: countDistinct(items.id).as("itemCount"),
       })
       .from(sessions)
-      .innerJoin(items, eq(sessions.itemId, items.id))
-      .innerJoin(itemPeople, eq(items.id, itemPeople.itemId))
+      .innerJoin(
+        items,
+        and(
+          eq(sessions.itemId, items.id),
+          eq(sessions.serverId, items.serverId),
+        ),
+      )
+      .innerJoin(
+        itemPeople,
+        and(
+          eq(items.id, itemPeople.itemId),
+          eq(items.serverId, itemPeople.serverId),
+        ),
+      )
       .innerJoin(
         people,
         and(
@@ -439,8 +500,20 @@ export async function getTopPeopleByPlayCount(
         itemCount: countDistinct(items.seriesId).as("itemCount"),
       })
       .from(sessions)
-      .innerJoin(items, eq(sessions.itemId, items.id))
-      .innerJoin(itemPeople, eq(items.seriesId, itemPeople.itemId))
+      .innerJoin(
+        items,
+        and(
+          eq(sessions.itemId, items.id),
+          eq(sessions.serverId, items.serverId),
+        ),
+      )
+      .innerJoin(
+        itemPeople,
+        and(
+          eq(itemPeople.itemId, creditedItemId),
+          eq(items.serverId, itemPeople.serverId),
+        ),
+      )
       .innerJoin(
         people,
         and(
@@ -506,14 +579,18 @@ export async function getTopDirectorActorCombinations(
   serverId: string | number,
   mediaType: MediaTypeFilter,
   limit = 15,
+  viewerUserId?: string,
 ): Promise<DirectorActorCombination[]> {
   "use cache";
+  cacheTag("user-analytics");
   cacheLife("hours");
 
   const serverIdNum = Number(serverId);
 
-  const { userExclusion, itemLibraryExclusion } =
-    await getStatisticsExclusions(serverId);
+  const { userExclusion, itemLibraryExclusion } = await getStatisticsExclusions(
+    serverId,
+    viewerUserId,
+  );
 
   // Create aliases for the self-join
   const directors = db
@@ -593,7 +670,13 @@ export async function getTopDirectorActorCombinations(
         itemCount: countDistinct(items.id).as("itemCount"),
       })
       .from(sessions)
-      .innerJoin(items, eq(sessions.itemId, items.id))
+      .innerJoin(
+        items,
+        and(
+          eq(sessions.itemId, items.id),
+          eq(sessions.serverId, items.serverId),
+        ),
+      )
       .innerJoin(directors, eq(items.id, directors.itemId))
       .innerJoin(actors, eq(items.id, actors.itemId))
       .innerJoin(directorPeople, eq(directors.personId, directorPeople.id))
@@ -641,7 +724,6 @@ export async function getTopDirectorActorCombinations(
       seriesConditions.push(itemLibraryExclusion);
     }
 
-    // For series, join on seriesId
     const seriesDirectors = db
       .select({
         itemId: itemPeople.itemId,
@@ -680,9 +762,15 @@ export async function getTopDirectorActorCombinations(
         itemCount: countDistinct(items.seriesId).as("itemCount"),
       })
       .from(sessions)
-      .innerJoin(items, eq(sessions.itemId, items.id))
-      .innerJoin(seriesDirectors, eq(items.seriesId, seriesDirectors.itemId))
-      .innerJoin(seriesActors, eq(items.seriesId, seriesActors.itemId))
+      .innerJoin(
+        items,
+        and(
+          eq(sessions.itemId, items.id),
+          eq(sessions.serverId, items.serverId),
+        ),
+      )
+      .innerJoin(seriesDirectors, eq(seriesDirectors.itemId, creditedItemId))
+      .innerJoin(seriesActors, eq(seriesActors.itemId, creditedItemId))
       .innerJoin(
         directorPeople,
         eq(seriesDirectors.personId, directorPeople.id),

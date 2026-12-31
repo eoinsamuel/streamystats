@@ -3,21 +3,25 @@
 import {
   type ColumnDef,
   type ColumnFiltersState,
+  type ColumnVisibilityState,
+  columnFilteringFeature,
+  columnVisibilityFeature,
+  createFilteredRowModel,
+  createPaginatedRowModel,
+  createSortedRowModel,
   flexRender,
-  getCoreRowModel,
-  getFilteredRowModel,
-  getPaginationRowModel,
-  getSortedRowModel,
+  rowPaginationFeature,
+  rowSelectionFeature,
+  rowSortingFeature,
   type SortingState,
-  useReactTable,
-  type VisibilityState,
+  tableFeatures,
+  useTable,
 } from "@tanstack/react-table";
 import { ArrowUpDown, ChevronDown, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import * as React from "react";
 import { useEffect } from "react";
-import { useDebounce } from "use-debounce";
 import { Poster } from "@/app/(app)/servers/[id]/(auth)/dashboard/Poster";
 import { FormattedDate } from "@/components/FormattedDate";
 import JellyfinAvatar from "@/components/JellyfinAvatar";
@@ -41,10 +45,27 @@ import {
 } from "@/components/ui/table";
 import { usePersistantState } from "@/hooks/usePersistantState";
 import { useQueryParams } from "@/hooks/useQueryParams";
+import { useUrlSearch } from "@/hooks/useUrlSearch";
 import type { HistoryItem, HistoryResponse } from "@/lib/db/history";
+import { autoFilterFns, autoSortFns } from "@/lib/table-features";
 import type { ServerPublic } from "@/lib/types";
 import { formatDuration } from "@/lib/utils";
 import { HistoryFilters } from "./HistoryFilters";
+
+// Kept outside the component so the table gets the same features object on
+// every render, as v9 expects.
+const features = tableFeatures({
+  columnFilteringFeature,
+  columnVisibilityFeature,
+  rowPaginationFeature,
+  rowSelectionFeature,
+  rowSortingFeature,
+  filteredRowModel: createFilteredRowModel(),
+  sortedRowModel: createSortedRowModel(),
+  paginatedRowModel: createPaginatedRowModel(),
+  filterFns: autoFilterFns,
+  sortFns: autoSortFns,
+});
 
 export interface HistoryTableProps {
   data: HistoryResponse;
@@ -74,19 +95,10 @@ export function HistoryTable({
   const currentSortBy = searchParams.get("sort_by") || "";
   const currentSortOrder = searchParams.get("sort_order") || "";
 
-  // Local state for search input before debouncing
-  const [searchInput, setSearchInput] = React.useState<string>(currentSearch);
-  const [debouncedSearch] = useDebounce(searchInput, 500);
-
-  // Update URL when debounced search changes
-  useEffect(() => {
-    if (debouncedSearch !== currentSearch) {
-      updateQueryParams({
-        search: debouncedSearch || null,
-        page: "1", // Reset to first page on search change
-      });
-    }
-  }, [debouncedSearch, currentSearch, updateQueryParams]);
+  const [searchInput, setSearchInput] = useUrlSearch({
+    currentSearch,
+    updateQueryParams,
+  });
 
   // Create sorting state based on URL parameters
   const sorting: SortingState = currentSortBy
@@ -108,7 +120,7 @@ export function HistoryTable({
     }
   };
 
-  const columns: ColumnDef<HistoryItem>[] = [
+  const columns: ColumnDef<typeof features, HistoryItem>[] = [
     {
       accessorFn: (row) => row.item?.name || row.session.itemName || "",
       id: "item_name",
@@ -147,6 +159,7 @@ export function HistoryTable({
                   parentThumbItemId: row.original.item?.parentThumbItemId,
                   parentThumbImageTag: row.original.item?.parentThumbImageTag,
                   imageBlurHashes: row.original.item?.imageBlurHashes,
+                  deletedAt: row.original.item?.deletedAt,
                 }}
                 server={server}
               />
@@ -320,7 +333,7 @@ export function HistoryTable({
     [],
   );
   const [columnVisibility, setColumnVisibility, _isLoadingVisibility] =
-    usePersistantState<VisibilityState>(
+    usePersistantState<ColumnVisibilityState>(
       `history-column-visibility-${server.id}`,
       {
         user_name: !hideUserColumn,
@@ -342,14 +355,11 @@ export function HistoryTable({
     }));
   }, [hideUserColumn, setColumnVisibility]);
 
-  const table = useReactTable({
+  const table = useTable({
+    features,
     data: data.data || [],
     columns,
     onColumnFiltersChange: setColumnFilters,
-    getCoreRowModel: getCoreRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
-    getSortedRowModel: getSortedRowModel(),
-    getFilteredRowModel: getFilteredRowModel(),
     onColumnVisibilityChange: setColumnVisibility,
     state: {
       sorting,

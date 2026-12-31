@@ -21,7 +21,16 @@ import {
 import pMap from "p-map";
 import { sleep } from "../../utils/sleep";
 import { formatSyncLogLine } from "./sync-log";
+import { getIdentityKeys } from "./item-identity";
+import { resolveItemName, UNTITLED_ITEM_NAME } from "./item-name";
 import { formatError } from "../../utils/format-error";
+import {
+  findItemIdsStoredUnder,
+  findUnlistedItemIds,
+  recordItemLibrary,
+  removeItemLibrary,
+} from "./item-libraries";
+import { deleteUnusedLibraries, findRemovedLibraries } from "./libraries";
 
 type ItemSyncTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -79,10 +88,14 @@ export async function syncItems(
         )
       : eq(libraries.serverId, server.id);
 
-    const serverLibraries = await db
-      .select()
-      .from(libraries)
-      .where(libraryCondition);
+    // Jellyfin answers with an error when asked for a removed library's items
+    const { removedIds } = await findRemovedLibraries({
+      serverId: server.id,
+      client,
+    });
+    const serverLibraries = (
+      await db.select().from(libraries).where(libraryCondition)
+    ).filter((library) => !removedIds.has(library.id));
 
     if (serverLibraries.length === 0) {
       const errorMsg = options.libraryId
@@ -119,6 +132,11 @@ export async function syncItems(
       })
     );
 
+    // The first library to list each item in this run, and for each library
+    // the items on record for it that it no longer lists
+    const listedIn = new Map<string, string>();
+    const unlistedByLibrary = new Map<string, string[]>();
+
     // Process libraries sequentially to avoid overwhelming Jellyfin / DB
     for (const library of serverLibraries) {
       const beforeLibraryMetrics = metrics.getCurrentMetrics();
@@ -139,12 +157,18 @@ export async function syncItems(
           })
         );
 
-        await syncLibraryItems(server, library, client, metrics, {
-          itemPageSize,
-          batchSize,
-          itemConcurrency,
-          apiRequestDelayMs,
-        });
+        const listedItemIds = await syncLibraryItems(
+          server,
+          library,
+          client,
+          metrics,
+          {
+            itemPageSize,
+            batchSize,
+            itemConcurrency,
+            apiRequestDelayMs,
+          }
+        );
         metrics.incrementLibrariesProcessed();
         const afterLibraryMetrics = metrics.getCurrentMetrics();
         const libraryErrors =
@@ -152,6 +176,23 @@ export async function syncItems(
         if (libraryErrors > 0) {
           errors.push(
             `Library ${library.name}: ${libraryErrors} item or page errors`
+          );
+        }
+
+        for (const itemId of listedItemIds) {
+          if (!listedIn.has(itemId)) {
+            listedIn.set(itemId, library.id);
+          }
+        }
+        // A listing cut short by an error says nothing about what is missing
+        if (libraryErrors === 0) {
+          unlistedByLibrary.set(
+            library.id,
+            await findUnlistedItemIds({
+              serverId: server.id,
+              libraryId: library.id,
+              listedItemIds,
+            })
           );
         }
 
@@ -197,6 +238,30 @@ export async function syncItems(
           }`
         );
       }
+    }
+
+    try {
+      // A renamed library is a new one to Jellyfin, with the same items
+      for (const libraryId of removedIds) {
+        unlistedByLibrary.set(
+          libraryId,
+          await findItemIdsStoredUnder({ serverId: server.id, libraryId })
+        );
+      }
+      await removeLeftLibraries({
+        serverId: server.id,
+        listedIn,
+        unlistedByLibrary,
+      });
+      if (removedIds.size > 0) {
+        await deleteUnusedLibraries({
+          serverId: server.id,
+          libraryIds: Array.from(removedIds),
+        });
+      }
+    } catch (error) {
+      metrics.incrementErrors();
+      errors.push(`Item libraries: ${formatError(error)}`);
     }
 
     const finalMetrics = metrics.finish();
@@ -278,10 +343,11 @@ async function syncLibraryItems(
     itemConcurrency: number;
     apiRequestDelayMs: number;
   }
-): Promise<void> {
+): Promise<string[]> {
   let startIndex = 0;
   let hasMoreItems = true;
   let page = 0;
+  const listedItemIds: string[] = [];
 
   while (hasMoreItems) {
     // Add delay between API requests
@@ -313,7 +379,7 @@ async function syncLibraryItems(
         jellyfinItems,
         async (jellyfinItem) => {
           try {
-            await processItem(jellyfinItem, library.id, metrics);
+            await processItem({ jellyfinItem, libraryId: library.id, serverId: server.id, metrics });
           } catch (error) {
             console.error(
               formatSyncLogLine("items-sync", {
@@ -336,6 +402,17 @@ async function syncLibraryItems(
         },
         { concurrency: options.itemConcurrency }
       );
+
+      // An unchanged item is skipped above, and may still be new to this library
+      const pageItemIds = jellyfinItems.map((jellyfinItem) => jellyfinItem.Id);
+      await recordItemLibrary({
+        serverId: server.id,
+        libraryId: library.id,
+        itemIds: pageItemIds,
+      });
+      for (const itemId of pageItemIds) {
+        listedItemIds.push(itemId);
+      }
       const processMs = Date.now() - processStart;
 
       const afterPageMetrics = metrics.getCurrentMetrics();
@@ -390,13 +467,64 @@ async function syncLibraryItems(
       break; // Stop processing this library on API error
     }
   }
+
+  return listedItemIds;
 }
 
-async function processItem(
-  jellyfinItem: JellyfinBaseItemDto,
-  libraryId: string,
-  metrics: SyncMetricsTracker
-): Promise<void> {
+/**
+ * An item that a library no longer lists has left it only if another library
+ * listed it in the same run. One that no library lists is gone from Jellyfin,
+ * and keeps its libraries for as long as its history is kept.
+ */
+async function removeLeftLibraries({
+  serverId,
+  listedIn,
+  unlistedByLibrary,
+}: {
+  serverId: number;
+  listedIn: Map<string, string>;
+  unlistedByLibrary: Map<string, string[]>;
+}): Promise<void> {
+  for (const [libraryId, unlistedItemIds] of unlistedByLibrary) {
+    const leftFor = new Map<string, string[]>();
+    for (const itemId of unlistedItemIds) {
+      const remainingLibraryId = listedIn.get(itemId);
+      if (remainingLibraryId === undefined) {
+        continue;
+      }
+      const itemIds = leftFor.get(remainingLibraryId);
+      if (itemIds) {
+        itemIds.push(itemId);
+      } else {
+        leftFor.set(remainingLibraryId, [itemId]);
+      }
+    }
+
+    for (const [remainingLibraryId, itemIds] of leftFor) {
+      await removeItemLibrary({
+        serverId,
+        libraryId,
+        remainingLibraryId,
+        itemIds,
+      });
+      console.info(
+        `[items-sync] serverId=${serverId} libraryId=${libraryId} removed ${itemIds.length} items that are now only in other libraries`
+      );
+    }
+  }
+}
+
+async function processItem({
+  jellyfinItem,
+  libraryId,
+  serverId,
+  metrics,
+}: {
+  jellyfinItem: JellyfinBaseItemDto;
+  libraryId: string;
+  serverId: number;
+  metrics: SyncMetricsTracker;
+}): Promise<void> {
   // Check if item already exists and compare etag for changes
   const existingItem = await db
     .select({
@@ -407,7 +535,7 @@ async function processItem(
       mediaSourcesSynced: items.mediaSourcesSynced,
     })
     .from(items)
-    .where(eq(items.id, jellyfinItem.Id))
+    .where(and(eq(items.id, jellyfinItem.Id), eq(items.serverId, serverId)))
     .limit(1);
 
   const isNewItem = existingItem.length === 0;
@@ -456,7 +584,6 @@ async function processItem(
     !needsItemTagsUpdate &&
     needsMediaSourcesSync
   ) {
-    const serverId = await getServerIdFromLibrary(libraryId);
     await syncMediaSources(jellyfinItem, serverId);
     metrics.incrementItemsProcessed();
     return;
@@ -474,13 +601,11 @@ async function processItem(
     return; // Skip if item hasn't changed and has no missing metadata to backfill
   }
 
-  const serverId = await getServerIdFromLibrary(libraryId);
-
   const itemData: NewItem = {
     id: jellyfinItem.Id,
     serverId,
     libraryId,
-    name: jellyfinItem.Name,
+    name: resolveItemName(jellyfinItem),
     type: jellyfinItem.Type,
     originalTitle: jellyfinItem.OriginalTitle || null,
     etag: jellyfinItem.Etag || null,
@@ -550,7 +675,7 @@ async function processItem(
       .insert(items)
       .values(itemData)
       .onConflictDoUpdate({
-        target: items.id,
+        target: [items.serverId, items.id],
         set: {
           ...itemData,
           deletedAt: null, // Clear deletion flag if item is back
@@ -580,29 +705,6 @@ async function processItem(
   }
 
   metrics.incrementItemsProcessed();
-}
-
-// Cache for server ID lookups
-const serverIdCache = new Map<string, number>();
-
-async function getServerIdFromLibrary(libraryId: string): Promise<number> {
-  if (serverIdCache.has(libraryId)) {
-    return serverIdCache.get(libraryId)!;
-  }
-
-  const library = await db
-    .select({ serverId: libraries.serverId })
-    .from(libraries)
-    .where(eq(libraries.id, libraryId))
-    .limit(1);
-
-  if (library.length === 0) {
-    throw new Error(`Library not found: ${libraryId}`);
-  }
-
-  const [{ serverId }] = library;
-  serverIdCache.set(libraryId, serverId);
-  return serverId;
 }
 
 export async function syncRecentlyAddedItems(
@@ -667,6 +769,7 @@ export async function syncRecentlyAddedItems(
     let allMappedItems: NewItem[] = [];
     let allInvalidItems: Array<{ id: string; error: string }> = [];
     let allJellyfinItemsForMediaSync: JellyfinBaseItemDto[] = [];
+    const listedByLibrary: Array<{ libraryId: string; itemIds: string[] }> = [];
 
     // Collect recent items from all valid libraries with their already-known library IDs
     let page = 0;
@@ -698,6 +801,10 @@ export async function syncRecentlyAddedItems(
         allMappedItems = allMappedItems.concat(validItems);
         allInvalidItems = allInvalidItems.concat(invalidItems);
         allJellyfinItemsForMediaSync = allJellyfinItemsForMediaSync.concat(jellyfinItemsForMediaSync);
+        listedByLibrary.push({
+          libraryId: library.id,
+          itemIds: validItems.map((item) => item.id),
+        });
 
         console.info(
           formatSyncLogLine("recent-items-sync", {
@@ -793,6 +900,10 @@ export async function syncRecentlyAddedItems(
       itemsMigrated,
       sessionsMigrated,
     } = await processValidItems(allMappedItems, allInvalidItems, server.id);
+
+    for (const { libraryId, itemIds } of listedByLibrary) {
+      await recordItemLibrary({ serverId: server.id, libraryId, itemIds });
+    }
 
     // Sync media sources for all processed items
     await syncMediaSourcesBatch(allJellyfinItemsForMediaSync, server.id);
@@ -927,7 +1038,7 @@ function mapJellyfinItem(
     id: jellyfinItem.Id,
     serverId,
     libraryId,
-    name: jellyfinItem.Name,
+    name: resolveItemName(jellyfinItem),
     type: jellyfinItem.Type,
     originalTitle: jellyfinItem.OriginalTitle || null,
     etag: jellyfinItem.Etag || null,
@@ -1001,8 +1112,17 @@ async function processValidItems(
   itemsMigrated: number;
   sessionsMigrated: number;
 }> {
+  // An item in several libraries is listed by each of them, and can only be
+  // inserted once. The first listing wins, as it does in the full sync.
+  const uniqueItems = new Map<string, NewItem>();
+  for (const item of validItems) {
+    if (!uniqueItems.has(item.id)) {
+      uniqueItems.set(item.id, item);
+    }
+  }
+
   // Fetch existing item metadata to detect changes and backfill missing tags.
-  const jellyfinIds = validItems.map((item) => item.id);
+  const jellyfinIds = Array.from(uniqueItems.keys());
 
   const existingItems = await db
     .select({ id: items.id, etag: items.etag, tags: items.tags })
@@ -1018,7 +1138,7 @@ async function processValidItems(
   const itemsToUpdate: NewItem[] = [];
   const unchangedItems: NewItem[] = [];
 
-  for (const item of validItems) {
+  for (const item of uniqueItems.values()) {
     const existingItem = existingMap.get(item.id);
 
     if (existingItem === undefined) {
@@ -1221,7 +1341,7 @@ async function checkAndMigrateDeletedItem({
   const migratedSessions = await tx
     .update(sessions)
     .set({ itemId: newItem.id })
-    .where(eq(sessions.itemId, deletedMatch.id))
+    .where(and(eq(sessions.itemId, deletedMatch.id), eq(sessions.serverId, newItem.serverId)))
     .returning({ id: sessions.id });
 
   result.sessionsMigrated = migratedSessions.length;
@@ -1230,14 +1350,14 @@ async function checkAndMigrateDeletedItem({
   const migratedRecs = await tx
     .update(hiddenRecommendations)
     .set({ itemId: newItem.id })
-    .where(eq(hiddenRecommendations.itemId, deletedMatch.id))
+    .where(and(eq(hiddenRecommendations.itemId, deletedMatch.id), eq(hiddenRecommendations.serverId, newItem.serverId)))
     .returning({ id: hiddenRecommendations.id });
 
   result.hiddenRecsMigrated = migratedRecs.length;
   result.migrated = true;
 
   // Hard-delete the old item since all related data has been migrated
-  await tx.delete(items).where(eq(items.id, deletedMatch.id));
+  await tx.delete(items).where(and(eq(items.id, deletedMatch.id), eq(items.serverId, newItem.serverId)));
 
   console.info(
     `[items-sync] Migrated ${result.sessionsMigrated} sessions and ${result.hiddenRecsMigrated} hidden recommendations from ${deletedMatch.id} to ${newItem.id}, deleted old item`
@@ -1257,39 +1377,35 @@ async function findDeletedItemMatch({
   tx: ItemSyncTransaction;
 }): Promise<{ id: string; matchReason: string } | null> {
   // 1. Try to match by provider IDs first (IMDB, TMDB, etc.) - most reliable
-  if (newItem.providerIds && typeof newItem.providerIds === "object") {
-    const providerIds = newItem.providerIds as Record<string, string>;
-
-    // Get all deleted items for this server that have provider IDs
+  const identityKeys = new Set(
+    getIdentityKeys({
+      type: newItem.type,
+      providerIds: newItem.providerIds,
+    })
+  );
+  if (identityKeys.size > 0) {
     const deletedItemsWithProviders = await tx
-      .select({ id: items.id, providerIds: items.providerIds })
+      .select({
+        id: items.id,
+        type: items.type,
+        providerIds: items.providerIds,
+      })
       .from(items)
       .where(
         and(
           eq(items.serverId, newItem.serverId),
+          eq(items.type, newItem.type),
           isNotNull(items.deletedAt),
           isNotNull(items.providerIds)
         )
       );
 
     for (const deletedItem of deletedItemsWithProviders) {
-      if (
-        !deletedItem.providerIds ||
-        typeof deletedItem.providerIds !== "object"
-      ) {
-        continue;
-      }
-
-      const deletedProviderIds = deletedItem.providerIds as Record<
-        string,
-        string
-      >;
-
-      // Check if any provider ID matches
-      for (const [provider, id] of Object.entries(providerIds)) {
-        if (id && deletedProviderIds[provider] === id) {
-          return { id: deletedItem.id, matchReason: `${provider}:${id}` };
-        }
+      const matchReason = getIdentityKeys(deletedItem).find((key) =>
+        identityKeys.has(key)
+      );
+      if (matchReason) {
+        return { id: deletedItem.id, matchReason };
       }
     }
   }
@@ -1405,8 +1521,14 @@ async function findDeletedItemMatch({
     }
   }
 
-  // Series: name + type + production_year
-  if (newItem.type === "Series" && newItem.name && newItem.productionYear) {
+  // Series: name + type + production_year. The fallback name says nothing about
+  // which series it is, so it must not pull in another series' history.
+  if (
+    newItem.type === "Series" &&
+    newItem.name &&
+    newItem.name !== UNTITLED_ITEM_NAME &&
+    newItem.productionYear
+  ) {
     const deletedSeries = await tx
       .select({ id: items.id })
       .from(items)
@@ -1446,7 +1568,7 @@ async function syncMediaSources(
     await db
       .update(items)
       .set({ mediaSourcesSynced: true })
-      .where(eq(items.id, jellyfinItem.Id));
+      .where(and(eq(items.id, jellyfinItem.Id), eq(items.serverId, serverId)));
     return;
   }
 
@@ -1468,7 +1590,7 @@ async function syncMediaSources(
     await db
       .update(items)
       .set({ mediaSourcesSynced: true })
-      .where(eq(items.id, jellyfinItem.Id));
+      .where(and(eq(items.id, jellyfinItem.Id), eq(items.serverId, serverId)));
     return;
   }
 
@@ -1477,8 +1599,9 @@ async function syncMediaSources(
       .insert(mediaSources)
       .values(mediaSourceRecords)
       .onConflictDoUpdate({
-        target: mediaSources.id,
+        target: [mediaSources.serverId, mediaSources.id],
         set: {
+          itemId: sql`EXCLUDED.item_id`,
           size: sql`EXCLUDED.size`,
           bitrate: sql`EXCLUDED.bitrate`,
           container: sql`EXCLUDED.container`,
@@ -1494,7 +1617,7 @@ async function syncMediaSources(
     await db
       .update(items)
       .set({ mediaSourcesSynced: true })
-      .where(eq(items.id, jellyfinItem.Id));
+      .where(and(eq(items.id, jellyfinItem.Id), eq(items.serverId, serverId)));
   } catch (error) {
     console.error(
       `[items-sync] Error syncing media sources for item ${jellyfinItem.Id}: ${
@@ -1555,8 +1678,9 @@ async function syncMediaSourcesBatch(
           .insert(mediaSources)
           .values(batch)
           .onConflictDoUpdate({
-            target: mediaSources.id,
+            target: [mediaSources.serverId, mediaSources.id],
             set: {
+              itemId: sql`EXCLUDED.item_id`,
               size: sql`EXCLUDED.size`,
               bitrate: sql`EXCLUDED.bitrate`,
               container: sql`EXCLUDED.container`,
@@ -1574,7 +1698,7 @@ async function syncMediaSourcesBatch(
     await db
       .update(items)
       .set({ mediaSourcesSynced: true })
-      .where(inArray(items.id, allItemIds));
+      .where(and(inArray(items.id, allItemIds), eq(items.serverId, serverId)));
   } catch (error) {
     console.error(
       `[items-sync] Error syncing media sources batch: ${

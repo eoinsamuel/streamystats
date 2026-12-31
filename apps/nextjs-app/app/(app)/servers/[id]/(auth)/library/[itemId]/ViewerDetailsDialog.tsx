@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/table";
 import type { ItemUserStats } from "@/lib/db/items";
 import { formatDateUS, formatDuration } from "@/lib/utils";
+import { useServerTimezone } from "@/providers/ServerTimezoneProvider";
 
 interface ViewerDetailsDialogProps {
   isOpen: boolean;
@@ -62,24 +63,46 @@ function getCompletionBadgeVariant(
 }
 
 // Only memoize the row component to prevent unnecessary re-renders of individual rows
-const ViewerRow = memo(({ viewer }: { viewer: ItemUserStats }) => (
-  <TableRow className="hover:bg-muted/30">
-    <TableCell className="font-medium">{viewer.user.name}</TableCell>
-    <TableCell className="text-center font-semibold">
-      {viewer.watchCount}
-    </TableCell>
-    <TableCell>{formatDuration(viewer.totalWatchTime)}</TableCell>
-    <TableCell>
-      <Badge variant={getCompletionBadgeVariant(viewer.completionRate)}>
-        {viewer.completionRate.toFixed(1)}%
-      </Badge>
-    </TableCell>
-    <TableCell className="text-sm text-muted-foreground">
-      {formatDateUS(viewer.lastWatched)}
-    </TableCell>
-  </TableRow>
-));
+const ViewerRow = memo(({ viewer }: { viewer: ItemUserStats }) => {
+  const timezone = useServerTimezone();
+  return (
+    <TableRow className="hover:bg-muted/30">
+      <TableCell className="font-medium">{viewer.user.name}</TableCell>
+      <TableCell className="text-center font-semibold">
+        {viewer.watchCount}
+      </TableCell>
+      <TableCell>{formatDuration(viewer.totalWatchTime)}</TableCell>
+      <TableCell>
+        <Badge variant={getCompletionBadgeVariant(viewer.completionRate)}>
+          {viewer.completionRate.toFixed(1)}%
+        </Badge>
+      </TableCell>
+      <TableCell className="text-sm text-muted-foreground">
+        {formatDateUS(viewer.lastWatched, timezone)}
+      </TableCell>
+    </TableRow>
+  );
+});
 ViewerRow.displayName = "ViewerRow";
+
+function SortHeader({
+  field,
+  label,
+  onSort,
+}: {
+  field: SortBy;
+  label: string;
+  onSort: (field: SortBy) => void;
+}) {
+  return (
+    <TableHead>
+      <Button variant="ghost" onClick={() => onSort(field)}>
+        {label}
+        <ArrowUpDown className="ml-2 h-4 w-4" />
+      </Button>
+    </TableHead>
+  );
+}
 
 export function ViewerDetailsDialog({
   isOpen,
@@ -170,15 +193,6 @@ export function ViewerDetailsDialog({
     serverId,
   ]);
 
-  const SortHeader = ({ field, label }: { field: SortBy; label: string }) => (
-    <TableHead>
-      <Button variant="ghost" onClick={() => handleSort(field)}>
-        {label}
-        <ArrowUpDown className="ml-2 h-4 w-4" />
-      </Button>
-    </TableHead>
-  );
-
   const displayViewers = apiData?.data ?? [];
   const pagination = apiData?.pagination ?? null;
 
@@ -265,11 +279,31 @@ export function ViewerDetailsDialog({
               <Table>
                 <TableHeader>
                   <TableRow>
-                    <SortHeader field="userName" label="Username" />
-                    <SortHeader field="watchCount" label="Plays" />
-                    <SortHeader field="totalWatchTime" label="Time Watched" />
-                    <SortHeader field="completionRate" label="Completion" />
-                    <SortHeader field="lastWatched" label="Last Watched" />
+                    <SortHeader
+                      field="userName"
+                      label="Username"
+                      onSort={handleSort}
+                    />
+                    <SortHeader
+                      field="watchCount"
+                      label="Plays"
+                      onSort={handleSort}
+                    />
+                    <SortHeader
+                      field="totalWatchTime"
+                      label="Time Watched"
+                      onSort={handleSort}
+                    />
+                    <SortHeader
+                      field="completionRate"
+                      label="Completion"
+                      onSort={handleSort}
+                    />
+                    <SortHeader
+                      field="lastWatched"
+                      label="Last Watched"
+                      onSort={handleSort}
+                    />
                   </TableRow>
                 </TableHeader>
                 <TableBody>

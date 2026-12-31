@@ -1,23 +1,26 @@
 "use client";
 
 import {
-  type Cell,
   type ColumnDef,
   type ColumnFiltersState,
+  type ColumnVisibilityState,
+  columnFilteringFeature,
+  columnSizingFeature,
+  columnVisibilityFeature,
+  createFilteredRowModel,
+  createPaginatedRowModel,
   flexRender,
-  getCoreRowModel,
-  getFilteredRowModel,
-  getPaginationRowModel,
-  type Row,
+  rowPaginationFeature,
+  rowSelectionFeature,
+  rowSortingFeature,
   type SortingState,
-  useReactTable,
-  type VisibilityState,
+  tableFeatures,
+  useTable,
 } from "@tanstack/react-table";
 import { ArrowUpDown, ChevronDown } from "lucide-react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import * as React from "react";
-import { useDebounce } from "use-debounce";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -35,7 +38,8 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { useQueryParams } from "@/hooks/useQueryParams";
-
+import { useUrlSearch } from "@/hooks/useUrlSearch";
+import { autoFilterFns } from "@/lib/table-features";
 import type {
   ItemWatchStats,
   ItemWatchStatsResponse,
@@ -45,6 +49,20 @@ import type {
 import { formatDuration } from "@/lib/utils";
 import { Poster } from "../dashboard/Poster";
 import LibraryDropdown from "./LibraryDropdown";
+
+// Kept outside the component so the table gets the same features object on
+// every render, as v9 expects.
+const features = tableFeatures({
+  columnFilteringFeature,
+  columnSizingFeature,
+  columnVisibilityFeature,
+  rowPaginationFeature,
+  rowSelectionFeature,
+  rowSortingFeature,
+  filteredRowModel: createFilteredRowModel(),
+  paginatedRowModel: createPaginatedRowModel(),
+  filterFns: autoFilterFns,
+});
 
 export interface ItemWatchStatsTableProps {
   server: ServerPublic;
@@ -58,6 +76,7 @@ export function ItemWatchStatsTable({
   libraries,
 }: ItemWatchStatsTableProps) {
   const searchParams = useSearchParams();
+  const { updateQueryParams } = useQueryParams();
 
   // Get current values from URL query params
   const currentPage = Number(searchParams.get("page") || "1");
@@ -65,27 +84,16 @@ export function ItemWatchStatsTable({
   const currentSortBy = searchParams.get("sort_by") || "";
   const currentSortOrder = searchParams.get("sort_order") || "";
 
-  // Local state for search input before debouncing
-  const [searchInput, setSearchInput] = React.useState<string>(currentSearch);
-  const [debouncedSearch] = useDebounce(searchInput, 500);
-
-  // Update URL when debounced search changes
-  React.useEffect(() => {
-    if (debouncedSearch !== currentSearch) {
-      updateQueryParams({
-        search: debouncedSearch || null,
-        page: "1", // Reset to first page on search change
-      });
-    }
-  }, [debouncedSearch]);
+  const [searchInput, setSearchInput] = useUrlSearch({
+    currentSearch,
+    updateQueryParams,
+  });
 
   const [columnFilters, setColumnFilters] = React.useState<ColumnFiltersState>(
     [],
   );
   const [columnVisibility, setColumnVisibility] =
-    React.useState<VisibilityState>({});
-
-  const { updateQueryParams } = useQueryParams();
+    React.useState<ColumnVisibilityState>({});
 
   // Create sorting state based on URL parameters
   const sorting: SortingState = currentSortBy
@@ -113,7 +121,7 @@ export function ItemWatchStatsTable({
     });
   };
 
-  const columns: ColumnDef<ItemWatchStats>[] = [
+  const columns: ColumnDef<typeof features, ItemWatchStats>[] = [
     {
       accessorFn: (row) => row.item.name,
       id: "name",
@@ -280,13 +288,11 @@ export function ItemWatchStatsTable({
     },
   ];
 
-  const table = useReactTable({
+  const table = useTable({
+    features,
     data: data?.data || [],
     columns,
     onColumnFiltersChange: setColumnFilters,
-    getCoreRowModel: getCoreRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
-    getFilteredRowModel: getFilteredRowModel(),
     onColumnVisibilityChange: setColumnVisibility,
     state: {
       columnFilters,
@@ -299,7 +305,7 @@ export function ItemWatchStatsTable({
   });
 
   return (
-    <div className="w-full">
+    <div id="library-items" className="w-full scroll-mt-20">
       <div className="flex items-center justify-start py-4 gap-2">
         <Input
           placeholder="Search items..."
@@ -357,16 +363,21 @@ export function ItemWatchStatsTable({
           </TableHeader>
           <TableBody>
             {table.getRowModel().rows?.length ? (
-              table
-                .getRowModel()
-                .rows.map((row) => (
-                  <MemoizedTableRow
-                    key={row.id}
-                    row={row}
-                    server={server}
-                    columns={columns}
-                  />
-                ))
+              table.getRowModel().rows.map((row) => (
+                <TableRow
+                  key={row.id}
+                  data-state={row.getIsSelected() && "selected"}
+                >
+                  {row.getVisibleCells().map((cell) => (
+                    <TableCell key={cell.id}>
+                      {flexRender(
+                        cell.column.columnDef.cell,
+                        cell.getContext(),
+                      )}
+                    </TableCell>
+                  ))}
+                </TableRow>
+              ))
             ) : (
               <TableRow>
                 <TableCell
@@ -410,29 +421,3 @@ export function ItemWatchStatsTable({
     </div>
   );
 }
-
-const MemoizedTableRow = React.memo(
-  ({
-    row,
-    server: _server,
-    columns: _columns,
-  }: {
-    row: Row<ItemWatchStats>;
-    server: ServerPublic;
-    columns: ColumnDef<ItemWatchStats>[];
-  }) => {
-    return (
-      <TableRow key={row.id} data-state={row.getIsSelected() && "selected"}>
-        {row.getVisibleCells().map((cell: Cell<ItemWatchStats, unknown>) => (
-          <TableCell key={cell.id}>
-            {flexRender(cell.column.columnDef.cell, cell.getContext())}
-          </TableCell>
-        ))}
-      </TableRow>
-    );
-  },
-  (prevProps, nextProps) => {
-    // Only re-render if row data has changed
-    return prevProps.row.original.item_id === nextProps.row.original.item_id;
-  },
-);

@@ -5,7 +5,7 @@ import { Container } from "@/components/Container";
 import { WrappedContent } from "@/components/wrapped/WrappedContent";
 import { WrappedLoading } from "@/components/wrapped/WrappedLoading";
 import { getServer } from "@/lib/db/server";
-import { getUserById, isUserAdmin } from "@/lib/db/users";
+import { getUserById, getViewerUserId, isUserAdmin } from "@/lib/db/users";
 import { getAvailableWrappedYears, getWrappedOverview } from "@/lib/db/wrapped";
 import { formatDuration } from "@/lib/utils";
 
@@ -17,7 +17,8 @@ export async function generateMetadata({
   const { id, year, userId } = await params;
   const server = await getServer({ serverId: id });
 
-  if (!server) {
+  // The title and description hold the user's name and watch time
+  if (!server || !(await isUserAdmin(server.id))) {
     return { title: "Wrapped" };
   }
 
@@ -31,6 +32,7 @@ export async function generateMetadata({
     serverId: server.id,
     userId: user.id,
     year: yearNum,
+    viewerUserId: await getViewerUserId(),
   });
 
   const watchTime = formatDuration(overview.totalWatchTimeSeconds);
@@ -59,7 +61,7 @@ export default async function AdminWrappedPage({
   }
 
   // Only admins can view other users' wrapped
-  const isAdmin = await isUserAdmin();
+  const isAdmin = await isUserAdmin(server.id);
   if (!isAdmin) {
     redirect(`/servers/${id}/wrapped/${year}`);
   }

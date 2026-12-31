@@ -16,7 +16,13 @@ import { useParams, useSearchParams } from "next/navigation";
 import { useRouter } from "nextjs-toploader/app";
 import * as React from "react";
 import { Suspense } from "react";
-import { CartesianGrid, Line, LineChart, XAxis } from "recharts";
+import {
+  CartesianGrid,
+  Line,
+  LineChart,
+  type MouseHandlerDataParam,
+  XAxis,
+} from "recharts";
 import {
   Card,
   CardContent,
@@ -37,6 +43,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { parseRangeDay } from "@/dates";
 import { useQueryParams } from "@/hooks/useQueryParams";
 import type { WatchTimePerType } from "@/lib/db/statistics";
 import { formatDuration } from "@/lib/utils";
@@ -107,7 +114,7 @@ function WatchTimeChartView({
 }) {
   const router = useRouter();
   const rangeStart = React.useMemo(() => {
-    const d = startOfDay(new Date(startDate));
+    const d = parseRangeDay(startDate);
     if (Number.isNaN(d.getTime())) {
       return addDays(startOfDay(new Date()), -7);
     }
@@ -115,7 +122,7 @@ function WatchTimeChartView({
   }, [startDate]);
 
   const rangeEnd = React.useMemo(() => {
-    const d = startOfDay(new Date(endDate));
+    const d = parseRangeDay(endDate);
     if (Number.isNaN(d.getTime())) {
       return startOfDay(new Date());
     }
@@ -124,7 +131,7 @@ function WatchTimeChartView({
 
   const tickFormatter = React.useCallback(
     (value: string) => {
-      const date = new Date(value);
+      const date = parseISO(value);
       if (bucket === "month") {
         return date.toLocaleDateString("en-US", {
           month: "short",
@@ -223,16 +230,10 @@ function WatchTimeChartView({
   }, [data, rangeStart, rangeEnd, bucket]);
 
   const handleClick = React.useCallback(
-    (data: unknown) => {
-      if (bucket !== "day") return;
+    ({ activeLabel }: MouseHandlerDataParam) => {
+      if (bucket !== "day" || activeLabel === undefined) return;
 
-      const eventData = data as {
-        activePayload?: Array<{ payload?: { date: string } }>;
-      } | null;
-      const payload = eventData?.activePayload?.[0]?.payload;
-      if (!payload?.date) return;
-
-      const date = parseISO(payload.date);
+      const date = parseISO(String(activeLabel));
       if (Number.isNaN(date.getTime())) return;
 
       const dateStr = format(date, "yyyy-MM-dd");

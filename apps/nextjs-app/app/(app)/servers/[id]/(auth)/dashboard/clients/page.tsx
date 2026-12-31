@@ -3,7 +3,6 @@ import { Suspense } from "react";
 import { Container } from "@/components/Container";
 import { PageTitle } from "@/components/PageTitle";
 import { Skeleton } from "@/components/ui/skeleton";
-import { setEndDateToEndOfDay } from "@/dates";
 import { getClientStatistics } from "@/lib/db/client-statistics";
 import { getServer } from "@/lib/db/server";
 import { getMe, getUsers, getViewerUserId, isUserAdmin } from "@/lib/db/users";
@@ -30,11 +29,8 @@ export default async function ClientsPage({
     redirect("/not-found");
   }
 
-  // No dates = all time (no redirect needed)
-  const effectiveEndDate = endDate ? setEndDateToEndOfDay(endDate) : undefined;
-
   const isAdmin = await isUserAdmin();
-  const users = await getUsers({ serverId: server.id });
+  const users = isAdmin ? await getUsers({ serverId: server.id }) : [];
 
   return (
     <Container className="flex flex-col">
@@ -47,7 +43,7 @@ export default async function ClientsPage({
         <ClientStats
           server={server}
           startDate={startDate}
-          endDate={effectiveEndDate}
+          endDate={endDate}
           userId={userId}
         />
       </Suspense>
@@ -72,11 +68,12 @@ async function ClientStats({
     getViewerUserId(),
   ]);
 
-  // Determine which userId to use:
-  // 1. If userId is provided in query params, use it
-  // 2. If user is not admin, use their own ID
-  // 3. Otherwise, undefined (all users)
-  const effectiveUserId = userId ? userId : isAdmin ? undefined : me?.id;
+  if (!me) {
+    redirect("/not-found");
+  }
+
+  // Only admins can pick a user, or see everyone when none is picked
+  const effectiveUserId = isAdmin ? userId || undefined : me.id;
 
   const stats = await getClientStatistics({
     serverId: server.id,

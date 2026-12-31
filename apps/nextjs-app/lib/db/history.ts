@@ -1,14 +1,6 @@
 import "server-only";
 
-import {
-  db,
-  type Item,
-  items,
-  type Session,
-  sessions,
-  type User,
-  users,
-} from "@streamystats/database";
+import { db, items, sessions, users } from "@streamystats/database";
 import {
   type AnyColumn,
   and,
@@ -17,18 +9,63 @@ import {
   eq,
   gte,
   ilike,
+  inArray,
   isNotNull,
+  isNull,
   lte,
+  notInArray,
   or,
   type SQL,
   sql,
 } from "drizzle-orm";
+import { parseValueFilter } from "@/lib/filter-values";
 import { getStatisticsExclusions } from "./exclusions";
+import {
+  type ItemSummary,
+  itemSummaryColumns,
+  type SessionSummary,
+  sessionSummaryColumns,
+  type UserSummary,
+  userSummaryColumns,
+} from "./row-columns";
+import { getServerTimezone } from "./server-time";
+import { toSessionDateRange } from "./session-date-range";
+
+const historyRowColumns = {
+  sessions: sessionSummaryColumns,
+  items: itemSummaryColumns,
+  users: userSummaryColumns,
+};
+
+/**
+ * A filter parameter as a condition: one value, a list (`a,b`), or
+ * everything except a list (`!a,b`); see lib/filter-values. An exclusion
+ * keeps rows with no value (e.g. no device name).
+ */
+function valueFilter(
+  column: AnyColumn,
+  raw: string,
+  mapValue: (value: string) => string = (value) => value,
+): SQL {
+  const filter = parseValueFilter(raw);
+  if (!filter) return eq(column, raw);
+  const values = [...new Set(filter.values.map(mapValue))];
+  return filter.mode === "include"
+    ? inArray(column, values)
+    : (or(isNull(column), notInArray(column, values)) as SQL);
+}
+
+/** Old links still filter on Series, while plays are recorded per episode. */
+function itemTypeFilter(raw: string): SQL {
+  return valueFilter(items.type, raw, (type) =>
+    type === "Series" ? "Episode" : type,
+  );
+}
 
 export interface HistoryItem {
-  session: Session;
-  item: Item | null;
-  user: User | null;
+  session: SessionSummary;
+  item: ItemSummary | null;
+  user: UserSummary | null;
 }
 
 export interface HistoryResponse {
@@ -51,6 +88,7 @@ interface UserHistoryOptions {
   deviceName?: string;
   clientName?: string;
   playMethod?: string;
+  viewerUserId?: string;
 }
 
 /**
@@ -98,65 +136,59 @@ export const getHistory = async (
   }
 
   // Add date range filters
-  if (filters?.startDate) {
-    const start = new Date(filters.startDate);
-    start.setHours(0, 0, 0, 0);
-    conditions.push(gte(sessions.createdAt, start));
-  }
-
-  if (filters?.endDate) {
-    const end = new Date(filters.endDate);
-    end.setHours(23, 59, 59, 999);
-    conditions.push(lte(sessions.createdAt, end));
-  }
+  const { start, end } = toSessionDateRange({
+    startDate: filters?.startDate,
+    endDate: filters?.endDate,
+    timezone: await getServerTimezone(serverId),
+  });
+  if (start) conditions.push(gte(sessions.startTime, start));
+  if (end) conditions.push(lte(sessions.startTime, end));
 
   // Add user filter
   if (filters?.userId) {
-    conditions.push(eq(sessions.userId, filters.userId));
+    conditions.push(valueFilter(sessions.userId, filters.userId));
   }
 
   // Add device name filter
   if (filters?.deviceName) {
-    conditions.push(eq(sessions.deviceName, filters.deviceName));
+    conditions.push(valueFilter(sessions.deviceName, filters.deviceName));
   }
 
   // Add client name filter
   if (filters?.clientName) {
-    conditions.push(eq(sessions.clientName, filters.clientName));
+    conditions.push(valueFilter(sessions.clientName, filters.clientName));
   }
 
   // Add play method filter
   if (filters?.playMethod) {
-    conditions.push(eq(sessions.playMethod, filters.playMethod));
+    conditions.push(valueFilter(sessions.playMethod, filters.playMethod));
   }
 
   // Add search filter if provided
   if (search?.trim()) {
     const searchTerm = `%${search.trim()}%`;
-    conditions.push(
-      or(
-        ilike(sessions.itemName, searchTerm),
-        ilike(sessions.userName, searchTerm),
-        ilike(items.name, searchTerm),
-        ilike(items.seriesName, searchTerm),
-      )!,
+    const matches = or(
+      ilike(sessions.itemName, searchTerm),
+      ilike(sessions.userName, searchTerm),
+      ilike(items.name, searchTerm),
+      ilike(items.seriesName, searchTerm),
     );
+    if (matches) conditions.push(matches);
   }
 
   // Add item type filter if provided (requires items join)
   if (filters?.itemType && filters.itemType !== "all") {
-    if (filters.itemType === "Series") {
-      conditions.push(eq(items.type, "Episode"));
-    } else {
-      conditions.push(eq(items.type, filters.itemType));
-    }
+    conditions.push(itemTypeFilter(filters.itemType));
   }
 
   // Build the query to get session data with joined item and user information
   const baseQuery = db
-    .select()
+    .select(historyRowColumns)
     .from(sessions)
-    .leftJoin(items, eq(sessions.itemId, items.id))
+    .leftJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .leftJoin(users, eq(sessions.userId, users.id))
     .where(and(...conditions));
 
@@ -203,7 +235,10 @@ export const getHistory = async (
   const totalCountQuery = db
     .select({ count: sql<number>`COUNT(*)` })
     .from(sessions)
-    .leftJoin(items, eq(sessions.itemId, items.id))
+    .leftJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .leftJoin(users, eq(sessions.userId, users.id))
     .where(and(...conditions));
 
@@ -246,8 +281,14 @@ export const getUserHistory = async (
     deviceName,
     clientName,
     playMethod,
+    viewerUserId,
   } = options;
   const offset = (page - 1) * perPage;
+
+  const { itemLibraryExclusion } = await getStatisticsExclusions(
+    serverId,
+    viewerUserId,
+  );
 
   // Build query conditions for specific user
   const conditions: SQL[] = [
@@ -255,56 +296,60 @@ export const getUserHistory = async (
     eq(sessions.userId, userId),
     isNotNull(sessions.itemId),
   ];
+  if (itemLibraryExclusion) {
+    conditions.push(itemLibraryExclusion);
+  }
 
   // Add search condition if provided
-  if (search) {
-    conditions.push(
-      or(
-        ilike(items.name, `%${search}%`),
-        ilike(sessions.clientName, `%${search}%`),
-        ilike(sessions.deviceName, `%${search}%`),
-      )!,
+  if (search?.trim()) {
+    const searchTerm = `%${search.trim()}%`;
+    const matches = or(
+      ilike(sessions.itemName, searchTerm),
+      ilike(items.name, searchTerm),
+      ilike(items.seriesName, searchTerm),
+      ilike(sessions.clientName, searchTerm),
+      ilike(sessions.deviceName, searchTerm),
     );
+    if (matches) conditions.push(matches);
   }
 
   // Add date range filters
-  if (startDate) {
-    const start = new Date(startDate);
-    start.setHours(0, 0, 0, 0);
-    conditions.push(gte(sessions.startTime, start));
-  }
-
-  if (endDate) {
-    const end = new Date(endDate);
-    end.setHours(23, 59, 59, 999);
-    conditions.push(lte(sessions.startTime, end));
-  }
+  const { start, end } = toSessionDateRange({
+    startDate,
+    endDate,
+    timezone: await getServerTimezone(serverId),
+  });
+  if (start) conditions.push(gte(sessions.startTime, start));
+  if (end) conditions.push(lte(sessions.startTime, end));
 
   // Add item type filter
-  if (itemType) {
-    conditions.push(eq(items.type, itemType));
+  if (itemType && itemType !== "all") {
+    conditions.push(itemTypeFilter(itemType));
   }
 
   // Add device name filter
   if (deviceName) {
-    conditions.push(eq(sessions.deviceName, deviceName));
+    conditions.push(valueFilter(sessions.deviceName, deviceName));
   }
 
   // Add client name filter
   if (clientName) {
-    conditions.push(eq(sessions.clientName, clientName));
+    conditions.push(valueFilter(sessions.clientName, clientName));
   }
 
   // Add play method filter
   if (playMethod) {
-    conditions.push(eq(sessions.playMethod, playMethod));
+    conditions.push(valueFilter(sessions.playMethod, playMethod));
   }
 
   // Build the query to get session data with joined item and user information
   const baseQuery = db
-    .select()
+    .select(historyRowColumns)
     .from(sessions)
-    .leftJoin(items, eq(sessions.itemId, items.id))
+    .leftJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .leftJoin(users, eq(sessions.userId, users.id))
     .where(and(...conditions));
 
@@ -352,7 +397,10 @@ export const getUserHistory = async (
   const totalCount = await db
     .select({ count: sql<number>`COUNT(*)` })
     .from(sessions)
-    .leftJoin(items, eq(sessions.itemId, items.id))
+    .leftJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .leftJoin(users, eq(sessions.userId, users.id))
     .where(and(...conditions))
     .then((result) => result[0]?.count || 0);
@@ -398,9 +446,12 @@ export const getItemHistory = async (
   }
 
   const data = await db
-    .select()
+    .select(historyRowColumns)
     .from(sessions)
-    .leftJoin(items, eq(sessions.itemId, items.id))
+    .leftJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .leftJoin(users, eq(sessions.userId, users.id))
     .where(and(...conditions))
     .orderBy(desc(sessions.createdAt))
@@ -473,25 +524,24 @@ export const getHistoryByFilters = async ({
     conditions.push(eq(sessions.userId, userId));
   }
 
-  if (startDate) {
-    const start = new Date(startDate);
-    start.setHours(0, 0, 0, 0);
-    conditions.push(gte(sessions.startTime, start));
-  }
-
-  if (endDate) {
-    const end = new Date(endDate);
-    end.setHours(23, 59, 59, 999);
-    conditions.push(lte(sessions.startTime, end));
-  }
+  const { start, end } = toSessionDateRange({
+    startDate,
+    endDate,
+    timezone: await getServerTimezone(serverId),
+  });
+  if (start) conditions.push(gte(sessions.startTime, start));
+  if (end) conditions.push(lte(sessions.startTime, end));
 
   const needsItemJoin =
     itemType && itemType !== "all" && itemType !== undefined;
 
   const query = db
-    .select()
+    .select(historyRowColumns)
     .from(sessions)
-    .leftJoin(items, eq(sessions.itemId, items.id))
+    .leftJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .leftJoin(users, eq(sessions.userId, users.id));
 
   if (needsItemJoin) {
@@ -519,6 +569,7 @@ export const getHistoryByFilters = async ({
  */
 export const getUniqueDeviceNames = async (
   serverId: number,
+  userId?: string,
 ): Promise<string[]> => {
   const result = await db
     .selectDistinct({ deviceName: sessions.deviceName })
@@ -526,6 +577,7 @@ export const getUniqueDeviceNames = async (
     .where(
       and(
         eq(sessions.serverId, serverId),
+        userId ? eq(sessions.userId, userId) : undefined,
         isNotNull(sessions.deviceName),
         isNotNull(sessions.itemId),
       ),
@@ -542,6 +594,7 @@ export const getUniqueDeviceNames = async (
  */
 export const getUniqueClientNames = async (
   serverId: number,
+  userId?: string,
 ): Promise<string[]> => {
   const result = await db
     .selectDistinct({ clientName: sessions.clientName })
@@ -549,6 +602,7 @@ export const getUniqueClientNames = async (
     .where(
       and(
         eq(sessions.serverId, serverId),
+        userId ? eq(sessions.userId, userId) : undefined,
         isNotNull(sessions.clientName),
         isNotNull(sessions.itemId),
       ),
@@ -565,6 +619,7 @@ export const getUniqueClientNames = async (
  */
 export const getUniquePlayMethods = async (
   serverId: number,
+  userId?: string,
 ): Promise<string[]> => {
   const result = await db
     .selectDistinct({ playMethod: sessions.playMethod })
@@ -572,6 +627,7 @@ export const getUniquePlayMethods = async (
     .where(
       and(
         eq(sessions.serverId, serverId),
+        userId ? eq(sessions.userId, userId) : undefined,
         isNotNull(sessions.playMethod),
         isNotNull(sessions.itemId),
       ),

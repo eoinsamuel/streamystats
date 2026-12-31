@@ -3,19 +3,28 @@
 import "server-only";
 
 import type { Session } from "@streamystats/database";
-import { db, sessions } from "@streamystats/database";
+import { db, items, sessions } from "@streamystats/database";
 import {
   and,
+  count,
   eq,
   gte,
   isNotNull,
   lte,
   notInArray,
   type SQL,
+  sql,
 } from "drizzle-orm";
-import { getExclusionSettings } from "./exclusions";
+import { getExclusionSettings, getStatisticsExclusions } from "./exclusions";
+import { atTimezone, getServerTimezone } from "./server-time";
+import { toSessionDateRange } from "./session-date-range";
 
 type UnknownRecord = Record<string, unknown>;
+
+const itemsJoinCondition = and(
+  eq(sessions.itemId, items.id),
+  eq(sessions.serverId, items.serverId),
+);
 
 function isRecord(value: unknown): value is UnknownRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -99,27 +108,36 @@ export async function getTranscodingStatistics(
   userId?: string,
 ): Promise<TranscodingStatisticsResponse> {
   // Get exclusion settings
-  const { excludedUserIds } = await getExclusionSettings(serverId);
+  const { userExclusion, itemLibraryExclusion, requiresItemsJoin } =
+    await getStatisticsExclusions(serverId);
 
   // Get all sessions with transcoding data for the specified date range
   const whereConditions: SQL[] = [eq(sessions.serverId, serverId)];
 
-  if (startDate) {
-    whereConditions.push(gte(sessions.startTime, new Date(startDate)));
+  const { start, end } = toSessionDateRange({
+    startDate,
+    endDate,
+    timezone: await getServerTimezone(serverId),
+  });
+  if (start) {
+    whereConditions.push(gte(sessions.startTime, start));
   }
-  if (endDate) {
-    whereConditions.push(lte(sessions.startTime, new Date(endDate)));
+  if (end) {
+    whereConditions.push(lte(sessions.startTime, end));
   }
   if (userId) {
     whereConditions.push(eq(sessions.userId, userId));
   }
 
   // Add exclusion filters
-  if (excludedUserIds.length > 0) {
-    whereConditions.push(notInArray(sessions.userId, excludedUserIds));
+  if (userExclusion) {
+    whereConditions.push(userExclusion);
+  }
+  if (itemLibraryExclusion) {
+    whereConditions.push(itemLibraryExclusion);
   }
 
-  const sessionData = await db
+  const sessionDataQuery = db
     .select({
       isTranscoded: sessions.isTranscoded,
       playMethod: sessions.playMethod,
@@ -137,7 +155,9 @@ export async function getTranscodingStatistics(
       rawData: sessions.rawData,
     })
     .from(sessions)
-    .where(and(...whereConditions));
+    .$dynamic();
+  if (requiresItemsJoin) sessionDataQuery.innerJoin(items, itemsJoinCondition);
+  const sessionData = await sessionDataQuery.where(and(...whereConditions));
 
   const totalSessions = sessionData.length;
 
@@ -395,11 +415,16 @@ export async function getBitrateDistribution(
     isNotNull(sessions.videoBitRate),
   ];
 
-  if (startDate) {
-    whereConditions.push(gte(sessions.startTime, new Date(startDate)));
+  const { start, end } = toSessionDateRange({
+    startDate,
+    endDate,
+    timezone: await getServerTimezone(serverId),
+  });
+  if (start) {
+    whereConditions.push(gte(sessions.startTime, start));
   }
-  if (endDate) {
-    whereConditions.push(lte(sessions.startTime, new Date(endDate)));
+  if (end) {
+    whereConditions.push(lte(sessions.startTime, end));
   }
 
   // Add exclusion filters
@@ -476,11 +501,16 @@ export async function getCodecDistribution(
 
   const whereConditions: SQL[] = [eq(sessions.serverId, serverId)];
 
-  if (startDate) {
-    whereConditions.push(gte(sessions.startTime, new Date(startDate)));
+  const { start, end } = toSessionDateRange({
+    startDate,
+    endDate,
+    timezone: await getServerTimezone(serverId),
+  });
+  if (start) {
+    whereConditions.push(gte(sessions.startTime, start));
   }
-  if (endDate) {
-    whereConditions.push(lte(sessions.startTime, new Date(endDate)));
+  if (end) {
+    whereConditions.push(lte(sessions.startTime, end));
   }
 
   // Add exclusion filters
@@ -543,11 +573,16 @@ export async function getResolutionDistribution(
     isNotNull(sessions.transcodingHeight),
   ];
 
-  if (startDate) {
-    whereConditions.push(gte(sessions.startTime, new Date(startDate)));
+  const { start, end } = toSessionDateRange({
+    startDate,
+    endDate,
+    timezone: await getServerTimezone(serverId),
+  });
+  if (start) {
+    whereConditions.push(gte(sessions.startTime, start));
   }
-  if (endDate) {
-    whereConditions.push(lte(sessions.startTime, new Date(endDate)));
+  if (end) {
+    whereConditions.push(lte(sessions.startTime, end));
   }
 
   // Add exclusion filters
@@ -606,4 +641,125 @@ export async function getResolutionDistribution(
   }
 
   return resolutionDistribution;
+}
+
+export interface TranscodingHistoryStat {
+  date: string;
+  directPlay: number;
+  transcode: number;
+  total: number;
+  reasons: Record<string, number>;
+}
+
+export async function getTranscodingStatisticsOverTime(
+  serverId: number,
+  startDate?: string,
+  endDate?: string,
+  userId?: string,
+): Promise<TranscodingHistoryStat[]> {
+  // Get exclusion settings
+  const { userExclusion, itemLibraryExclusion, requiresItemsJoin } =
+    await getStatisticsExclusions(serverId);
+
+  const timezone = await getServerTimezone(serverId);
+  const { start, end } = toSessionDateRange({ startDate, endDate, timezone });
+  const startedAt = atTimezone(sessions.startTime, timezone);
+
+  const whereConditions: SQL[] = [eq(sessions.serverId, serverId)];
+
+  if (start) {
+    whereConditions.push(gte(sessions.startTime, start));
+  }
+  if (end) {
+    whereConditions.push(lte(sessions.startTime, end));
+  }
+  if (userId) {
+    whereConditions.push(eq(sessions.userId, userId));
+  }
+
+  // Add exclusion filters
+  if (userExclusion) {
+    whereConditions.push(userExclusion);
+  }
+  if (itemLibraryExclusion) {
+    whereConditions.push(itemLibraryExclusion);
+  }
+
+  // SQL CASE expression replicating the is-direct-play priority logic
+  const isDirectPlayCase = sql`
+    CASE
+      WHEN ${sessions.isTranscoded} IS NOT NULL THEN
+        CASE WHEN ${sessions.isTranscoded} = false THEN 1 ELSE 0 END
+      WHEN ${sessions.playMethod} IS NOT NULL THEN
+        CASE WHEN ${sessions.playMethod} = 'DirectPlay' THEN 1 ELSE 0 END
+      ELSE
+        CASE WHEN ${sessions.transcodingVideoCodec} IS NULL
+              AND ${sessions.transcodingAudioCodec} IS NULL
+              AND ${sessions.transcodingContainer} IS NULL
+             THEN 1 ELSE 0 END
+    END`;
+
+  const filter = and(...whereConditions);
+
+  // Query 1: Aggregate direct play vs transcode counts per day
+  const dailyStatsQuery = db
+    .select({
+      date: sql<string>`DATE(${startedAt})`.as("date"),
+      directPlay: sql<number>`COALESCE(SUM(${isDirectPlayCase}), 0)`.as(
+        "direct_play",
+      ),
+      transcode: sql<number>`COALESCE(SUM(1 - (${isDirectPlayCase})), 0)`.as(
+        "transcode",
+      ),
+      total: count().as("total"),
+    })
+    .from(sessions)
+    .$dynamic();
+  if (requiresItemsJoin) dailyStatsQuery.innerJoin(items, itemsJoinCondition);
+  const dailyStats = await dailyStatsQuery
+    .where(filter)
+    .groupBy(sql`DATE(${startedAt})`)
+    .orderBy(sql`DATE(${startedAt})`);
+
+  // Query 2: Aggregate transcode reason counts per day
+  // Only for sessions that are transcoded
+  const reasonRowsQuery = db
+    .select({
+      date: sql<string>`DATE(${startedAt})`.as("date"),
+      reason: sql<string>`unnest(${sessions.transcodeReasons})`.as("reason"),
+      count: count().as("count"),
+    })
+    .from(sessions)
+    .$dynamic();
+  if (requiresItemsJoin) reasonRowsQuery.innerJoin(items, itemsJoinCondition);
+  const reasonRows = await reasonRowsQuery
+    .where(
+      and(
+        ...whereConditions,
+        isNotNull(sessions.transcodeReasons),
+        eq(sessions.isTranscoded, true),
+      ),
+    )
+    .groupBy(
+      sql`DATE(${startedAt})`,
+      sql`unnest(${sessions.transcodeReasons})`,
+    );
+
+  // Build a lookup of reasons per date
+  const reasonsByDate = new Map<string, Record<string, number>>();
+  for (const row of reasonRows) {
+    if (!row.date || !row.reason) continue;
+    const dateKey = row.date;
+    const reasons = reasonsByDate.get(dateKey) ?? {};
+    reasons[row.reason] = Number(row.count);
+    reasonsByDate.set(dateKey, reasons);
+  }
+
+  return dailyStats.map((row) => ({
+    date: row.date,
+    directPlay: Number(row.directPlay),
+    transcode: Number(row.transcode),
+    total: Number(row.total),
+    reasons: reasonsByDate.get(row.date) ?? {},
+  }));
 }

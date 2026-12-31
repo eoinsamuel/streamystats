@@ -8,6 +8,7 @@ import { type ChatConfig, createChatModel } from "@/lib/ai/providers";
 import { createChatTools } from "@/lib/ai/tools";
 import { getServerWithSecrets } from "@/lib/db/server";
 import { getSession } from "@/lib/session";
+import { formatLocalDate } from "@/lib/timezone";
 
 export const maxDuration = 60;
 
@@ -126,7 +127,7 @@ export async function POST(req: Request) {
     }
 
     const tools = createChatTools(server.id, session.id, session.isAdmin);
-    const convertedMessages = convertToModelMessages(messages);
+    const convertedMessages = await convertToModelMessages(messages);
 
     const result = streamText({
       model,
@@ -135,6 +136,7 @@ export async function POST(req: Request) {
 Current user context:
 - Name: ${session.name}
 - ID: ${session.id}
+- Today: ${formatLocalDate(new Date(), "yyyy-MM-dd, EEEE", server.timezone)} (${server.timezone})
 `,
       messages: convertedMessages,
       tools,

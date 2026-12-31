@@ -1,5 +1,3 @@
-"use server";
-
 import "server-only";
 
 import { db } from "@streamystats/database";
@@ -137,6 +135,7 @@ async function getSeriesRecommendations(
   viewerUserId?: string,
 ): Promise<SeriesRecommendationItem[]> {
   "use cache";
+  cacheTag("user-analytics");
   cacheLife("hours");
   cacheTag(
     `series-recommendations-${serverIdNum}`,
@@ -232,10 +231,12 @@ async function getUserSpecificSeriesRecommendations(
   );
 
   // Get user's watch history for episodes, aggregated by series
-  // Only include series where user watched at least 2 episodes
+  // Only include series where user watched at least 2 episodes. The series comes
+  // from the episode: a play keeps the ID a series had then, also when it has
+  // been added again under a new one.
   const userSeriesWatchHistory = await db
     .select({
-      seriesId: sessions.seriesId,
+      seriesId: items.seriesId,
       totalPlayDuration: sql<number>`SUM(${sessions.playDuration})`.as(
         "totalPlayDuration",
       ),
@@ -245,15 +246,19 @@ async function getUserSpecificSeriesRecommendations(
       lastWatched: sql<Date>`MAX(${sessions.endTime})`.as("lastWatched"),
     })
     .from(sessions)
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(
       and(
         eq(sessions.serverId, serverId),
         eq(sessions.userId, userId),
-        isNotNull(sessions.seriesId),
+        isNotNull(items.seriesId),
         isNotNull(sessions.playDuration),
       ),
     )
-    .groupBy(sessions.seriesId)
+    .groupBy(items.seriesId)
     .having(sql`COUNT(DISTINCT ${sessions.itemId}) >= 2`)
     .orderBy(sql`MAX(${sessions.endTime}) DESC`);
 
@@ -286,6 +291,7 @@ async function getUserSpecificSeriesRecommendations(
         eq(items.type, "Series"),
         isNotNull(items.embedding),
         inArray(items.id, seriesIds),
+        itemLibraryExclusion,
       ),
     );
 
@@ -524,8 +530,10 @@ export const getSimilarSeriesForItem = async (
   serverId: string | number,
   itemId: string,
   limit = 10,
+  viewerUserId?: string,
 ): Promise<SeriesRecommendationItem[]> => {
   "use cache";
+  cacheTag("user-analytics");
   cacheLife("hours");
   cacheTag(
     `series-recommendations-${serverId}`,
@@ -538,6 +546,10 @@ export const getSimilarSeriesForItem = async (
     );
 
     const serverIdNum = Number(serverId);
+    const { itemLibraryExclusion } = await getStatisticsExclusions(
+      serverIdNum,
+      viewerUserId,
+    );
 
     // Get the target series with its embedding
     const targetSeries = await db.query.items.findFirst({
@@ -550,7 +562,7 @@ export const getSimilarSeriesForItem = async (
       columns: itemCardWithEmbeddingColumns,
     });
 
-    if (!targetSeries || !targetSeries.embedding) {
+    if (!targetSeries?.embedding) {
       debugLog(`❌ Target series not found or missing embedding: ${itemId}`);
       return [];
     }
@@ -577,6 +589,7 @@ export const getSimilarSeriesForItem = async (
           isNotNull(items.embedding),
           dimensionFilter,
           sql`${items.id} != ${itemId}`, // Exclude the target series itself
+          itemLibraryExclusion,
         ),
       )
       .orderBy(asc(distance))

@@ -4,10 +4,11 @@ import { db, items, jobResults, servers } from "@streamystats/database";
 import type { EmbeddingJobResult, Server } from "@streamystats/database/schema";
 import { generateText } from "ai";
 import { and, count, desc, eq, sql } from "drizzle-orm";
+import { normalizeAnthropicBaseUrl } from "@/lib/ai/anthropic-url";
 import { type ChatProvider, createChatModel } from "@/lib/ai/providers";
 import { parseDeviceName } from "@/lib/device";
 import { jellyfinHeaders } from "@/lib/jellyfin-auth";
-import type { ServerPublic } from "@/lib/types";
+import type { ServerPublic, SignInServer } from "@/lib/types";
 
 type ServerPublicSelectRow = Omit<
   ServerPublic,
@@ -73,6 +74,13 @@ export const getServers = async (): Promise<ServerPublic[]> => {
   return rows.map((r) => toServerPublic(r as ServerPublicSelectRow));
 };
 
+/** The servers to choose from when signing in */
+export const getSignInServers = async (): Promise<SignInServer[]> => {
+  return await db
+    .select({ id: servers.id, name: servers.name, url: servers.url })
+    .from(servers);
+};
+
 export const getServer = async ({
   serverId,
 }: {
@@ -120,6 +128,27 @@ const cancelServerJobs = async (serverId: number): Promise<void> => {
 };
 
 /**
+ * Has the job server drop the recurring jobs of servers that are gone
+ */
+const removeOrphanedSchedules = async (): Promise<void> => {
+  const jobServerUrl =
+    process.env.JOB_SERVER_URL && process.env.JOB_SERVER_URL !== "undefined"
+      ? process.env.JOB_SERVER_URL
+      : "http://localhost:3005";
+
+  try {
+    const response = await fetch(
+      `${jobServerUrl}/api/jobs/scheduler/remove-orphaned-schedules`,
+      { method: "POST", signal: AbortSignal.timeout(10000) },
+    );
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  } catch (error) {
+    // Non-critical: the job server also does this when it starts
+    console.warn("Failed to remove the schedules of a deleted server:", error);
+  }
+};
+
+/**
  * Deletes a server and all its associated data
  * This will cascade delete all related users, libraries, activities, sessions, and items
  * Also cancels any queued jobs for the server
@@ -152,6 +181,9 @@ export const deleteServer = async ({
     await cancelServerJobs(serverId);
 
     await db.delete(servers).where(eq(servers.id, serverId));
+
+    // After the delete, so a server that could not be deleted keeps its schedules
+    await removeOrphanedSchedules();
 
     return {
       success: true,
@@ -406,20 +438,21 @@ export const getEmbeddingProgress = async ({
             `[embeddings] serverId=${serverId} action=staleDetected status=markFailed heartbeatAgeMs=${heartbeatAge}`,
           );
 
-          // Mark the stale job as failed
-          await db.insert(jobResults).values({
-            jobId: `cleanup-${serverId}-${Date.now()}`,
-            jobName: "generate-item-embeddings",
-            status: "failed",
-            result: {
-              serverId,
-              error: "Job timed out or became stale",
-              staleSince: new Date().toISOString(),
-              originalJobId: job.jobId,
-            },
-            processingTime: null,
-            error: "Job exceeded maximum processing time or lost heartbeat",
-          });
+          // Mark the stale job's own row as failed, so the job can still
+          // overwrite it with its real outcome if it was only slow.
+          await db
+            .update(jobResults)
+            .set({
+              status: "failed",
+              error: "Job exceeded maximum processing time or lost heartbeat",
+              result: {
+                ...(isPlainObject(job.result) ? job.result : {}),
+                serverId,
+                error: "Job timed out or became stale",
+                staleSince: new Date().toISOString(),
+              },
+            })
+            .where(eq(jobResults.id, job.id));
 
           status = "failed";
         } else {
@@ -455,6 +488,10 @@ export const getEmbeddingProgress = async ({
   }
 };
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 // Helper function to cleanup stale embedding jobs across all servers
 export const cleanupStaleEmbeddingJobs = async (): Promise<number> => {
   try {
@@ -467,6 +504,13 @@ export const cleanupStaleEmbeddingJobs = async (): Promise<number> => {
           eq(jobResults.jobName, "generate-item-embeddings"),
           eq(jobResults.status, "processing"),
           sql`${jobResults.createdAt} < NOW() - INTERVAL '10 minutes'`,
+          // Skip rows whose job already finished in another row.
+          sql`NOT EXISTS (
+            SELECT 1 FROM job_results done
+            WHERE done.job_id = ${jobResults.jobId}
+              AND done.id <> ${jobResults.id}
+              AND done.status IN ('completed', 'failed')
+          )`,
         ),
       );
 
@@ -965,7 +1009,7 @@ export const testChatConnection = async ({
 
     if (config.provider === "anthropic") {
       const response = await fetch(
-        `${config.baseUrl || "https://api.anthropic.com"}/v1/messages`,
+        `${normalizeAnthropicBaseUrl(config.baseUrl)}/messages`,
         {
           method: "POST",
           headers: {

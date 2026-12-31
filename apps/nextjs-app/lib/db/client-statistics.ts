@@ -14,6 +14,8 @@ import {
 } from "drizzle-orm";
 import { cacheLife, cacheTag } from "next/cache";
 import { getStatisticsExclusions } from "./exclusions";
+import { getServerTimezone } from "./server-time";
+import { toSessionDateRange } from "./session-date-range";
 
 export interface ClientStat {
   clientName: string;
@@ -76,6 +78,7 @@ export async function getClientStatistics({
   viewerUserId?: string;
 }): Promise<ClientStatisticsResponse> {
   "use cache";
+  cacheTag("user-analytics");
   cacheLife("days");
   cacheTag(`client-statistics-${serverId}`);
 
@@ -88,11 +91,16 @@ export async function getClientStatistics({
     isNotNull(sessions.clientName),
   ];
 
-  if (startDate) {
-    whereConditions.push(gte(sessions.startTime, new Date(startDate)));
+  const { start, end } = toSessionDateRange({
+    startDate,
+    endDate,
+    timezone: await getServerTimezone(serverId),
+  });
+  if (start) {
+    whereConditions.push(gte(sessions.startTime, start));
   }
-  if (endDate) {
-    whereConditions.push(lte(sessions.startTime, new Date(endDate)));
+  if (end) {
+    whereConditions.push(lte(sessions.startTime, end));
   }
   if (userId) {
     whereConditions.push(eq(sessions.userId, userId));
@@ -106,7 +114,10 @@ export async function getClientStatistics({
     whereConditions.push(itemLibraryExclusion);
   }
 
-  const itemsJoinCondition = eq(sessions.itemId, items.id);
+  const itemsJoinCondition = and(
+    eq(sessions.itemId, items.id),
+    eq(sessions.serverId, items.serverId),
+  );
 
   // Get all client statistics
   const clientStatsQuery = db

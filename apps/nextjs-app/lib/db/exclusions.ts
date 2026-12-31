@@ -2,6 +2,7 @@ import "server-only";
 
 import {
   db,
+  itemLibraries,
   items,
   libraries,
   servers,
@@ -9,7 +10,8 @@ import {
   users,
 } from "@streamystats/database";
 import type { AnyColumn } from "drizzle-orm";
-import { and, eq, inArray, notInArray, type SQL, sql } from "drizzle-orm";
+import { and, eq, inArray, not, notInArray, type SQL, sql } from "drizzle-orm";
+import { cache } from "react";
 
 export interface ExclusionSettings {
   excludedUserIds: string[];
@@ -17,14 +19,19 @@ export interface ExclusionSettings {
 }
 
 /**
- * Get exclusion settings for a server.
- * Results are cached for performance.
+ * Get exclusion settings for a server. Every statistics query on a page asks
+ * for them, so they're read once per server request (React's cache), and a
+ * change shows on the next request.
  */
 export async function getExclusionSettings(
   serverId: number | string,
 ): Promise<ExclusionSettings> {
-  const id = Number(serverId);
+  return readExclusionSettings(Number(serverId));
+}
 
+const readExclusionSettings = cache(async function readExclusionSettings(
+  id: number,
+): Promise<ExclusionSettings> {
   const server = await db.query.servers.findFirst({
     where: eq(servers.id, id),
     columns: {
@@ -37,33 +44,63 @@ export async function getExclusionSettings(
     excludedUserIds: server?.excludedUserIds ?? [],
     excludedLibraryIds: server?.excludedLibraryIds ?? [],
   };
-}
+});
 
 /**
  * Get the library IDs a user is allowed to access, or null if unrestricted.
  * Returns null when the user has EnableAllFolders=true or is an admin.
+ * A user who isn't in the database yet gets no libraries: what they may see is
+ * unknown until they're synced. Admins and API keys never get here, since
+ * callers leave the user out for them.
  * Returns the intersection of user's enabledFolders minus server exclusions otherwise.
  */
 async function getUserAllowedLibraryIds(
   serverId: number | string,
   userId: string,
 ): Promise<string[] | null> {
-  const id = Number(serverId);
+  return readUserAllowedLibraryIds(Number(serverId), userId);
+}
 
-  const user = await db.query.users.findFirst({
-    where: and(eq(users.id, userId), eq(users.serverId, id)),
-    columns: {
-      enableAllFolders: true,
-      enabledFolders: true,
-      isAdministrator: true,
-    },
-  });
+const readUserAllowedLibraryIds = cache(
+  async function readUserAllowedLibraryIds(
+    id: number,
+    userId: string,
+  ): Promise<string[] | null> {
+    const user = await db.query.users.findFirst({
+      where: and(eq(users.id, userId), eq(users.serverId, id)),
+      columns: {
+        enableAllFolders: true,
+        enabledFolders: true,
+        isAdministrator: true,
+      },
+    });
 
-  if (!user || user.isAdministrator || user.enableAllFolders) {
-    return null;
+    if (!user) {
+      return [];
+    }
+    if (user.isAdministrator || user.enableAllFolders) {
+      return null;
+    }
+
+    return user.enabledFolders ?? [];
+  },
+);
+
+/**
+ * Build the library condition for rows of the 'items' table. An item can be in
+ * several libraries while items.library_id only holds one of them, so it passes
+ * when any of its libraries does. The others are in item_libraries, and an item
+ * with nothing recorded there is judged by its own library alone.
+ */
+export function buildItemLibraryCondition(
+  buildLibraryCondition: (column: AnyColumn) => SQL | undefined,
+): SQL | undefined {
+  const ownLibrary = buildLibraryCondition(items.libraryId);
+  const recordedLibrary = buildLibraryCondition(itemLibraries.libraryId);
+  if (!ownLibrary || !recordedLibrary) {
+    return undefined;
   }
-
-  return user.enabledFolders ?? [];
+  return sql`(${ownLibrary} OR EXISTS (SELECT 1 FROM ${itemLibraries} WHERE ${itemLibraries.serverId} = ${items.serverId} AND ${itemLibraries.itemId} = ${items.id} AND ${recordedLibrary}))`;
 }
 
 /**
@@ -77,7 +114,9 @@ export async function getStatisticsExclusions(
 ) {
   const [settings, allowedLibraryIds] = await Promise.all([
     getExclusionSettings(serverId),
-    userId ? getUserAllowedLibraryIds(serverId, userId) : Promise.resolve(null),
+    userId === undefined
+      ? Promise.resolve(null)
+      : getUserAllowedLibraryIds(serverId, userId),
   ]);
   const { excludedUserIds, excludedLibraryIds } = settings;
 
@@ -125,7 +164,7 @@ export async function getStatisticsExclusions(
       : undefined,
 
     // For queries involving 'items' table (either direct or joined)
-    itemLibraryExclusion: buildLibraryCondition(items.libraryId),
+    itemLibraryExclusion: buildItemLibraryCondition(buildLibraryCondition),
 
     // For 'users' table queries
     usersTableExclusion: hasUserExclusions
@@ -161,30 +200,28 @@ export function buildLibraryExclusionCondition(
   if (excludedLibraryIds.length === 0) {
     return undefined;
   }
-  return notInArray(items.libraryId, excludedLibraryIds);
+  return buildItemLibraryCondition((column) =>
+    notInArray(column, excludedLibraryIds),
+  );
 }
 
 /**
- * Get item IDs that belong to excluded libraries.
+ * Get item IDs that belong to excluded libraries only.
  * Useful when you need to filter sessions without joining items table.
  */
 export async function getExcludedItemIds(
   serverId: number,
   excludedLibraryIds: string[],
 ): Promise<string[]> {
-  if (excludedLibraryIds.length === 0) {
+  const libraryCondition = buildLibraryExclusionCondition(excludedLibraryIds);
+  if (!libraryCondition) {
     return [];
   }
 
   const excludedItems = await db
     .select({ id: items.id })
     .from(items)
-    .where(
-      and(
-        eq(items.serverId, serverId),
-        inArray(items.libraryId, excludedLibraryIds),
-      ),
-    );
+    .where(and(eq(items.serverId, serverId), not(libraryCondition)));
 
   return excludedItems.map((item) => item.id);
 }

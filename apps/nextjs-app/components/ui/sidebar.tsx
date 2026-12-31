@@ -45,12 +45,15 @@ type SidebarContextProps = {
 const SidebarContext = React.createContext<SidebarContextProps | null>(null);
 
 function useSidebar() {
+  // Not from the provider: the sidebar is streamed in after it, and would be
+  // hydrated as the mobile one while the server sent the other
+  const isMobile = useIsMobile();
   const context = React.useContext(SidebarContext);
   if (!context) {
     throw new Error("useSidebar must be used within a SidebarProvider.");
   }
 
-  return context;
+  return { ...context, isMobile };
 }
 
 const SidebarProvider = React.forwardRef<
@@ -219,6 +222,13 @@ const Sidebar = React.forwardRef<
               } as React.CSSProperties
             }
             side={side}
+            onClick={(event) => {
+              // The layout stays mounted between pages, so nothing else closes
+              // the menu. Links in its dropdowns bubble up here too.
+              if (event.target instanceof Element && event.target.closest("a")) {
+                setOpenMobile(false);
+              }
+            }}
           >
             <SheetHeader className="sr-only">
               <SheetTitle>Sidebar</SheetTitle>

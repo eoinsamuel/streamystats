@@ -1,9 +1,12 @@
+import { getMergedUserTarget } from "@streamystats/database";
 import { jwtVerify } from "jose";
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 import { basePath } from "@/lib/utils";
 import { getServer, getServers } from "./lib/db/server";
 import { jellyfinHeaders } from "./lib/jellyfin-auth";
+import { parsePublicUrl, withPublicHost } from "./lib/public-url";
+import { isAllowedServerFunctionRequest } from "./lib/server-action-request";
 import { getInternalUrl } from "./lib/server-url";
 
 const SECURITY_HEADERS: Record<string, string> = {
@@ -64,6 +67,23 @@ function getSessionSecret(): Uint8Array {
 
 const SESSION_SECRET = getSessionSecret();
 
+const PUBLIC_URL = process.env.PUBLIC_URL;
+if (PUBLIC_URL && !parsePublicUrl(PUBLIC_URL)) {
+  console.warn(
+    "PUBLIC_URL is ignored: it must be a full address, like https://streamystats.example.com",
+  );
+}
+
+const next = (request: NextRequest) =>
+  NextResponse.next({
+    request: {
+      headers: withPublicHost({
+        headers: request.headers,
+        publicUrl: PUBLIC_URL,
+      }),
+    },
+  });
+
 interface SessionUser {
   id: string;
   name: string;
@@ -100,7 +120,7 @@ export const config = {
      * - _next/image (image optimization files)
      * - favicon, icons, metadata, and static assets
      */
-    "/((?!api|_next/static|_next/image|favicon.ico|favicon.svg|favicon-96x96.png|icon.png|apple-touch-icon.*|web-app-manifest-|manifest.json|sql-js/.*|.*\\.wasm|.*\\.png|.*\\.svg|.*\\.ico).*)",
+    "/((?!api|_next/static|_next/image|favicon.ico|favicon.svg|favicon-96x96.png|icon.png|apple-icon.png|apple-touch-icon.*|web-app-manifest-|manifest.json|sql-js/.*).*)",
   ],
 };
 
@@ -190,6 +210,18 @@ const getSessionUser = async (
       isAdmin: payload.isAdmin as boolean,
     };
 
+    if (
+      await getMergedUserTarget({
+        serverId: session.serverId,
+        userId: session.id,
+      })
+    ) {
+      return {
+        type: ResultType.Error,
+        error:
+          "Account permanently merged. Sign in with the destination account.",
+      };
+    }
     // Validate the Jellyfin token is still valid
     const tokenValidation = await validateJellyfinToken(request, session);
     if (tokenValidation.type === ResultType.Error) {
@@ -265,14 +297,6 @@ interface TokenValidationCacheEntry {
 const tokenValidationCache = new Map<string, TokenValidationCacheEntry>();
 const TOKEN_CACHE_TTL_MS = 60_000; // 60 seconds
 
-function isPrefetchRequest(request: NextRequest): boolean {
-  return (
-    request.headers.has("next-router-prefetch") ||
-    request.headers.get("purpose") === "prefetch" ||
-    request.headers.get("sec-purpose") === "prefetch"
-  );
-}
-
 /**
  * Validates that the Jellyfin access token is still valid.
  * This catches expired/revoked tokens even though the session JWT is valid.
@@ -289,16 +313,13 @@ const validateJellyfinToken = async (
     };
   }
 
+  // Prefetches go through here too: the page load that triggers them has
+  // just filled this cache, so they rarely reach Jellyfin.
   const cacheKey = `${tokenCookie.value}:${session.serverId}:${session.id}`;
   const cached = tokenValidationCache.get(cacheKey);
   const now = Date.now();
   if (cached && cached.expiresAt > now) {
     return cached.result;
-  }
-
-  // Skip live external call on prefetch requests when signed JWT session is already verified
-  if (isPrefetchRequest(request)) {
-    return { type: ResultType.Success, data: true };
   }
 
   const server = await getCachedServer(session.serverId.toString());
@@ -380,6 +401,15 @@ export async function proxy(request: NextRequest) {
 }
 
 async function handleProxy(request: NextRequest) {
+  if (
+    !isAllowedServerFunctionRequest({
+      method: request.method,
+      actionId: request.headers.get("next-action"),
+    })
+  ) {
+    return new NextResponse(null, { status: 403 });
+  }
+
   const { pathname } = request.nextUrl;
   const { id, page, subPage, name, userSubPage } = parsePathname(pathname);
 
@@ -388,7 +418,7 @@ async function handleProxy(request: NextRequest) {
   // If there are no servers, redirect to /setup
   if (servers.length === 0) {
     if (page === "setup") {
-      return NextResponse.next();
+      return next(request);
     }
     return NextResponse.redirect(new URL(`${basePath}/setup`, request.url));
   }
@@ -400,7 +430,7 @@ async function handleProxy(request: NextRequest) {
 
   // If the page is public, return the response
   if (page && PUBLIC_PATHS.includes(page)) {
-    return NextResponse.next();
+    return next(request);
   }
 
   // Get user from signed session cookie
@@ -412,7 +442,7 @@ async function handleProxy(request: NextRequest) {
 
     // If we're already on the reconnect page, allow access
     if (page === "reconnect") {
-      return NextResponse.next();
+      return next(request);
     }
 
     // Redirect to reconnect page
@@ -495,5 +525,5 @@ async function handleProxy(request: NextRequest) {
   }
 
   // Allow the request to proceed
-  return NextResponse.next();
+  return next(request);
 }

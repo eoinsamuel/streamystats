@@ -2,13 +2,7 @@
 
 import "server-only";
 
-import {
-  db,
-  type Item,
-  items,
-  libraries,
-  sessions,
-} from "@streamystats/database";
+import { db, items, libraries, sessions } from "@streamystats/database";
 import {
   and,
   count,
@@ -22,10 +16,13 @@ import {
   sql,
   sum,
 } from "drizzle-orm";
-import { cacheLife } from "next/cache";
+import { cacheLife, cacheTag } from "next/cache";
 import { getStatisticsExclusions } from "./exclusions";
+import { type ItemSummary, itemSummaryColumns } from "./row-columns";
+import { atTimezone, getServerTimezone } from "./server-time";
+import { toSessionDateRange } from "./session-date-range";
 
-interface ItemWithStats extends Item {
+interface ItemWithStats extends ItemSummary {
   totalPlayCount: number;
   totalPlayDuration: number;
 }
@@ -40,12 +37,17 @@ export async function getMostWatchedItems({
   serverId,
   userId,
   viewerUserId,
+  startDate,
+  endDate,
 }: {
   serverId: string | number;
   userId?: string | number;
   viewerUserId?: string;
+  startDate?: string;
+  endDate?: string;
 }): Promise<MostWatchedItems> {
   "use cache";
+  cacheTag("user-analytics");
   cacheLife("hours");
 
   // Get exclusion settings
@@ -55,7 +57,10 @@ export async function getMostWatchedItems({
   );
 
   // First get the aggregated session data for Movies and Episodes
-  const whereConditions: SQL[] = [
+  const timezone = await getServerTimezone(serverId);
+  const { start, end } = toSessionDateRange({ startDate, endDate, timezone });
+
+  const whereConditions: (SQL | undefined)[] = [
     eq(sessions.serverId, Number(serverId)),
     isNotNull(sessions.itemId),
   ];
@@ -63,6 +68,13 @@ export async function getMostWatchedItems({
   // Add userId filter if provided
   if (userId !== undefined) {
     whereConditions.push(eq(sessions.userId, String(userId)));
+  }
+
+  if (start) {
+    whereConditions.push(gte(sessions.startTime, start));
+  }
+  if (end) {
+    whereConditions.push(lte(sessions.startTime, end));
   }
 
   // Add exclusion filters
@@ -92,7 +104,10 @@ export async function getMostWatchedItems({
   // Batch fetch all items in a single query instead of N+1 queries
   // Also filter out items from excluded libraries
   const itemIds = sessionStats.map((stat) => stat.itemId);
-  const itemConditions: SQL[] = [inArray(items.id, itemIds)];
+  const itemConditions: SQL[] = [
+    eq(items.serverId, Number(serverId)),
+    inArray(items.id, itemIds),
+  ];
 
   if (itemLibraryExclusion) {
     itemConditions.push(itemLibraryExclusion);
@@ -101,7 +116,7 @@ export async function getMostWatchedItems({
   const itemsData =
     itemIds.length > 0
       ? await db
-          .select()
+          .select(itemSummaryColumns)
           .from(items)
           .where(and(...itemConditions))
       : [];
@@ -140,10 +155,9 @@ export async function getMostWatchedItems({
 
       // Also collect episodes by seriesId for series aggregation
       if (item.seriesId) {
-        if (!episodesBySeriesId.has(item.seriesId)) {
-          episodesBySeriesId.set(item.seriesId, []);
-        }
-        episodesBySeriesId.get(item.seriesId)!.push(item);
+        const episodes = episodesBySeriesId.get(item.seriesId) ?? [];
+        episodes.push(item);
+        episodesBySeriesId.set(item.seriesId, episodes);
       }
     }
   }
@@ -171,10 +185,11 @@ export async function getMostWatchedItems({
   if (seriesStatsMap.size > 0) {
     const seriesIds = Array.from(seriesStatsMap.keys());
     const seriesItems = await db
-      .select()
+      .select(itemSummaryColumns)
       .from(items)
       .where(
         and(
+          eq(items.serverId, Number(serverId)),
           inArray(items.id, seriesIds),
           eq(items.type, "Series"),
           eq(items.serverId, Number(serverId)),
@@ -228,16 +243,21 @@ export async function getWatchTimePerType({
   userId?: string | number;
   viewerUserId?: string;
 }): Promise<WatchTimePerType> {
+  cacheTag("user-analytics");
   // Get exclusion settings
   const { userExclusion, itemLibraryExclusion } = await getStatisticsExclusions(
     serverId,
     viewerUserId,
   );
 
-  const whereConditions: SQL[] = [
+  const timezone = await getServerTimezone(serverId);
+  const startedAt = atTimezone(sessions.startTime, timezone);
+  const { start, end } = toSessionDateRange({ startDate, endDate, timezone });
+
+  const whereConditions: (SQL | undefined)[] = [
     eq(sessions.serverId, Number(serverId)),
-    gte(sessions.startTime, new Date(startDate)),
-    lte(sessions.startTime, new Date(endDate)),
+    start && gte(sessions.startTime, start),
+    end && lte(sessions.startTime, end),
     isNotNull(sessions.itemId),
   ];
 
@@ -253,14 +273,14 @@ export async function getWatchTimePerType({
 
   const rawResults = await db
     .select({
-      date: sql<string>`DATE(${sessions.startTime})`.as("date"),
+      date: sql<string>`DATE(${startedAt})`.as("date"),
       itemId: sessions.itemId,
       totalWatchTime: sum(sessions.playDuration),
     })
     .from(sessions)
     .where(and(...whereConditions))
-    .groupBy(sql`DATE(${sessions.startTime})`, sessions.itemId)
-    .orderBy(sql`DATE(${sessions.startTime})`);
+    .groupBy(sql`DATE(${startedAt})`, sessions.itemId)
+    .orderBy(sql`DATE(${startedAt})`);
 
   const results = rawResults
     .map((result) => ({
@@ -275,7 +295,10 @@ export async function getWatchTimePerType({
   const itemIds = [
     ...new Set(results.map((r) => r.itemId).filter((id) => id)),
   ] as string[];
-  const itemTypeConditions: SQL[] = [inArray(items.id, itemIds)];
+  const itemTypeConditions: SQL[] = [
+    eq(items.serverId, Number(serverId)),
+    inArray(items.id, itemIds),
+  ];
   if (itemLibraryExclusion) {
     itemTypeConditions.push(itemLibraryExclusion);
   }
@@ -368,14 +391,19 @@ export async function getWatchTimeByLibrary({
   endDate: string;
   viewerUserId?: string;
 }): Promise<LibraryWatchTime> {
+  cacheTag("user-analytics");
   // Get exclusion settings
   const { userExclusion, librariesTableExclusion } =
     await getStatisticsExclusions(serverId, viewerUserId);
 
-  const whereConditions: SQL[] = [
+  const timezone = await getServerTimezone(serverId);
+  const startedAt = atTimezone(sessions.startTime, timezone);
+  const { start, end } = toSessionDateRange({ startDate, endDate, timezone });
+
+  const whereConditions: (SQL | undefined)[] = [
     eq(sessions.serverId, Number(serverId)),
-    gte(sessions.startTime, new Date(startDate)),
-    lte(sessions.startTime, new Date(endDate)),
+    start && gte(sessions.startTime, start),
+    end && lte(sessions.startTime, end),
     isNotNull(sessions.itemId),
   ];
 
@@ -389,23 +417,33 @@ export async function getWatchTimeByLibrary({
 
   const results = await db
     .select({
-      date: sql<string>`DATE(${sessions.startTime})`.as("date"),
+      date: sql<string>`DATE(${startedAt})`.as("date"),
       libraryId: libraries.id,
       libraryName: libraries.name,
       libraryType: libraries.type,
       totalWatchTime: sum(sessions.playDuration),
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
-    .innerJoin(libraries, eq(items.libraryId, libraries.id))
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
+    .innerJoin(
+      libraries,
+      and(
+        eq(items.libraryId, libraries.id),
+        eq(items.serverId, libraries.serverId),
+      ),
+    )
     .where(and(...whereConditions))
     .groupBy(
-      sql`DATE(${sessions.startTime})`,
+      sql`DATE(${startedAt})`,
+      libraries.serverId,
       libraries.id,
       libraries.name,
       libraries.type,
     )
-    .orderBy(sql`DATE(${sessions.startTime})`, libraries.name);
+    .orderBy(sql`DATE(${startedAt})`, libraries.name);
 
   const statistics: LibraryWatchTime = {};
 
@@ -444,17 +482,22 @@ export async function getMostWatchedDay({
   userId?: string | number;
   viewerUserId?: string;
 }): Promise<MostWatchedDay | null> {
+  cacheTag("user-analytics");
   // Get exclusion settings
   const { userExclusion, itemLibraryExclusion } = await getStatisticsExclusions(
     serverId,
     viewerUserId,
   );
 
-  const whereConditions: SQL[] = [
+  const timezone = await getServerTimezone(serverId);
+  const startedAt = atTimezone(sessions.startTime, timezone);
+  const { start, end } = toSessionDateRange({ startDate, endDate, timezone });
+
+  const whereConditions: (SQL | undefined)[] = [
     eq(sessions.serverId, Number(serverId)),
     isNotNull(sessions.startTime),
-    gte(sessions.startTime, new Date(startDate)),
-    lte(sessions.startTime, new Date(endDate)),
+    start && gte(sessions.startTime, start),
+    end && lte(sessions.startTime, end),
   ];
 
   if (userId !== undefined) {
@@ -472,13 +515,16 @@ export async function getMostWatchedDay({
   // Join with items to filter by library
   const rows = await db
     .select({
-      date: sql<string>`DATE(${sessions.startTime})`.as("date"),
+      date: sql<string>`DATE(${startedAt})`.as("date"),
       totalWatchTime: sum(sessions.playDuration).as("totalWatchTime"),
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(and(...whereConditions))
-    .groupBy(sql`DATE(${sessions.startTime})`)
+    .groupBy(sql`DATE(${startedAt})`)
     .orderBy(desc(sum(sessions.playDuration)))
     .limit(1);
 
@@ -507,18 +553,23 @@ export async function getMostActiveUsersDay({
   endDate: string;
   viewerUserId?: string;
 }): Promise<MostActiveUsersDay | null> {
+  cacheTag("user-analytics");
   // Get exclusion settings
   const { userExclusion } = await getStatisticsExclusions(
     serverId,
     viewerUserId,
   );
 
-  const whereConditions: SQL[] = [
+  const timezone = await getServerTimezone(serverId);
+  const startedAt = atTimezone(sessions.startTime, timezone);
+  const { start, end } = toSessionDateRange({ startDate, endDate, timezone });
+
+  const whereConditions: (SQL | undefined)[] = [
     eq(sessions.serverId, Number(serverId)),
     isNotNull(sessions.startTime),
     isNotNull(sessions.userId),
-    gte(sessions.startTime, new Date(startDate)),
-    lte(sessions.startTime, new Date(endDate)),
+    start && gte(sessions.startTime, start),
+    end && lte(sessions.startTime, end),
   ];
 
   // Add exclusion filters
@@ -528,14 +579,14 @@ export async function getMostActiveUsersDay({
 
   const rows = await db
     .select({
-      date: sql<string>`DATE(${sessions.startTime})`.as("date"),
+      date: sql<string>`DATE(${startedAt})`.as("date"),
       activeUsers: sql<number>`COUNT(DISTINCT ${sessions.userId})`.as(
         "activeUsers",
       ),
     })
     .from(sessions)
     .where(and(...whereConditions))
-    .groupBy(sql`DATE(${sessions.startTime})`)
+    .groupBy(sql`DATE(${startedAt})`)
     .orderBy(desc(sql<number>`COUNT(DISTINCT ${sessions.userId})`))
     .limit(1);
 

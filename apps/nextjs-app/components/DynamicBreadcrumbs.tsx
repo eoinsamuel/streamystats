@@ -3,7 +3,7 @@
 import { House } from "lucide-react";
 import { useParams, usePathname } from "next/navigation";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { getUserById } from "@/lib/db/users";
+import { getUserNameAction } from "@/lib/user-actions";
 import { basePath } from "@/lib/utils";
 import {
   Breadcrumb,
@@ -79,9 +79,12 @@ export const DynamicBreadcrumbs: React.FC = () => {
           fetchedRef.current.add(segment);
 
           try {
-            const user = await getUserById({ userId: segment, serverId: id });
-            if (!cancelled && user?.name) {
-              setDynamicLabels((prev) => ({ ...prev, [segment]: user.name }));
+            const name = await getUserNameAction({
+              userId: segment,
+              serverId: id,
+            });
+            if (!cancelled && name) {
+              setDynamicLabels((prev) => ({ ...prev, [segment]: name }));
             }
           } catch {
             // Ignore errors
@@ -139,9 +142,12 @@ export const DynamicBreadcrumbs: React.FC = () => {
           </BreadcrumbLink>
         </BreadcrumbItem>
         {pathSegments.map((segment, index) => {
-          const url = `${basePath}/servers/${id}/${pathSegments
-            .slice(0, index + 1)
-            .join("/")}`;
+          // The people are listed on the dashboard, /actors has no page
+          const path =
+            segment === "actors"
+              ? "dashboard/people"
+              : pathSegments.slice(0, index + 1).join("/");
+          const url = `${basePath}/servers/${id}/${path}`;
           return (
             <React.Fragment key={url}>
               <BreadcrumbSeparator />

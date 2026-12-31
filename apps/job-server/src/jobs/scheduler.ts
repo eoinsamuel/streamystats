@@ -9,6 +9,7 @@ import {
 } from "@streamystats/database";
 import { eq, and, sql, ne, or, isNull, lt } from "drizzle-orm";
 import { getJobQueue } from "./queue";
+import { skipsStartupFullSync } from "./interrupted-jobs";
 import { JELLYFIN_JOB_NAMES } from "../jellyfin/workers";
 import { GEOLOCATION_JOB_NAMES } from "./geolocation-jobs";
 import { BACKFILL_JOB_NAMES } from "./server-jobs";
@@ -146,11 +147,7 @@ class SyncScheduler {
     await this.performStartupCleanup();
     await this.triggerJellyfinIdBackfill();
 
-    const skipStartupFullSync =
-      Bun.env.SKIP_STARTUP_FULL_SYNC?.toLowerCase() === "true" ||
-      Bun.env.SKIP_STARTUP_FULL_SYNC === "1";
-
-    if (skipStartupFullSync) {
+    if (skipsStartupFullSync()) {
       console.log("[scheduler] trigger=startup-full-sync status=skipped reason=SKIP_STARTUP_FULL_SYNC");
     } else {
       console.log("[scheduler] trigger=startup-full-sync");
@@ -191,6 +188,13 @@ class SyncScheduler {
     // new per-job schedules, causing duplicate job executions.
     await this.cleanupLegacySchedules(allServers.map((s) => s.id));
 
+    // Servers can be deleted while the job server is down
+    try {
+      await this.removeOrphanedSchedules();
+    } catch (error) {
+      console.error("[scheduler] failed to remove orphaned schedules", error);
+    }
+
     for (const server of allServers) {
       await this.syncSchedulesForServer(server.id, server.name);
     }
@@ -219,8 +223,8 @@ class SyncScheduler {
 
       try {
         if (isEnabled) {
-          // Create or update the schedule. singletonKey prevents a new
-          // instance from being queued while the previous one is still active.
+          // Create or update the schedule. pg-boss itself doesn't hold back a
+          // job because of its singletonKey: recurring-jobs.ts finds them by it.
           // Spread sendOptions first so key/singletonKey always take precedence.
           await boss.schedule(
             config.pgBossName,
@@ -249,6 +253,51 @@ class SyncScheduler {
         );
       }
     }
+  }
+
+  /**
+   * Schedule the recurring jobs of a server that was just created. Never throws:
+   * the server exists either way, and the next start schedules it again.
+   */
+  async scheduleNewServer(serverId: number, serverName: string): Promise<void> {
+    try {
+      await this.syncSchedulesForServer(serverId, serverName);
+    } catch (error) {
+      console.error(
+        `[scheduler] failed to schedule new server="${serverName}" serverId=${serverId}`,
+        error
+      );
+    }
+  }
+
+  /**
+   * Remove the schedules of servers that no longer exist. pg-boss keeps them in
+   * its own table, out of reach of the cascade that deletes a server's data.
+   */
+  async removeOrphanedSchedules(): Promise<number> {
+    const boss = await getJobQueue();
+    // Read before the servers, so a server created meanwhile is never missing
+    const schedules = await boss.getSchedules();
+    const allServers = await db.select({ id: servers.id }).from(servers);
+    const serverIds = new Set(allServers.map((server) => server.id));
+    let removed = 0;
+
+    for (const { name, key } of schedules) {
+      const match = /^server-(\d+)(?:-|$)/.exec(key);
+      if (!match) continue;
+
+      const serverId = Number.parseInt(match[1], 10);
+      if (serverIds.has(serverId)) continue;
+
+      await boss.unschedule(name, key);
+      this.serverJobConfigs.delete(serverId);
+      removed++;
+    }
+
+    if (removed > 0) {
+      console.log(`[scheduler] removed orphaned schedules count=${removed}`);
+    }
+    return removed;
   }
 
   /**

@@ -1,5 +1,5 @@
 # Build stage
-FROM oven/bun:1.4.2 AS builder
+FROM oven/bun:1.4.5 AS builder
 WORKDIR /app
 
 # Copy configuration files
@@ -32,7 +32,7 @@ RUN bun add geoip-lite@2.0.3
 RUN bun build ./src/index.ts --compile --minify --outfile server
 
 # Production runtime stage - Debian Slim (glibc compatible)
-FROM debian:bookworm-20260824-slim AS runner
+FROM debian:bookworm-20261123-slim AS runner
 
 # Install minimal dependencies (wget/curl for healthcheck)
 RUN apt-get update && apt-get install -y curl ca-certificates && rm -rf /var/lib/apt/lists/*

@@ -1,4 +1,5 @@
 import type { Server as DatabaseServer } from "@streamystats/database";
+import type { ItemSummary } from "./db/row-columns";
 
 // Re-export types from database
 export type {
@@ -18,6 +19,8 @@ export type ServerPublic = Omit<
   hasChatApiKey: boolean;
 };
 
+export type SignInServer = Pick<ServerPublic, "id" | "name" | "url">;
+
 // Type definitions for library statistics
 export interface AggregatedLibraryStatistics {
   movies_count: number;
@@ -33,7 +36,7 @@ export interface AggregatedLibraryStatistics {
 // Type definitions for item watch statistics
 export interface ItemWatchStats {
   item_id: string;
-  item: Item;
+  item: ItemSummary;
   total_watch_time: number;
   watch_count: number;
   unique_viewers: number;

@@ -19,12 +19,12 @@ import { getMostWatchedItems } from "@/lib/db/statistics";
 import {
   getUserById,
   getUserGenreStats,
-  getUsers,
   getUserWatchStats,
   getViewerUserId,
-  getWatchTimePerWeekDay,
+  getWatchTimePerWeekDayByType,
   isUserAdmin,
 } from "@/lib/db/users";
+import { requirePageSelfOrAdmin } from "@/lib/page-auth";
 import { getSession } from "@/lib/session";
 import { formatDuration } from "@/lib/utils";
 import { HistoryTable } from "../../history/HistoryTable";
@@ -72,6 +72,7 @@ export default async function User({
   if (!server) {
     redirect("/");
   }
+  await requirePageSelfOrAdmin({ serverId: server.id, userId });
 
   const user = await getUserById({ userId: userId, serverId: server.id });
   if (!user) {
@@ -97,14 +98,13 @@ export default async function User({
     mostWatched,
     almostDone,
     anomalyData,
-    users,
     deviceNames,
     clientNames,
     playMethods,
     inferredSessionCount,
   ] = await Promise.all([
     getUserWatchStats({ serverId: server.id, userId: user.id }),
-    getWatchTimePerWeekDay({
+    getWatchTimePerWeekDayByType({
       serverId: server.id,
       userId: user.id,
       viewerUserId,
@@ -121,15 +121,15 @@ export default async function User({
       deviceName: deviceName || undefined,
       clientName: clientName || undefined,
       playMethod: playMethod || undefined,
+      viewerUserId,
     }),
-    getUserGenreStats({ userId: user.id, serverId: server.id }),
+    getUserGenreStats({ userId: user.id, serverId: server.id, viewerUserId }),
     getMostWatchedItems({ serverId: server.id, userId: user.id, viewerUserId }),
     getAlmostDoneSeries({ serverId: server.id, userId: user.id, viewerUserId }),
     getUserAnomalies(server.id, user.id, { resolved: false, limit: 1 }),
-    getUsers({ serverId: server.id }),
-    getUniqueDeviceNames(server.id),
-    getUniqueClientNames(server.id),
-    getUniquePlayMethods(server.id),
+    getUniqueDeviceNames(server.id, user.id),
+    getUniqueClientNames(server.id, user.id),
+    getUniquePlayMethods(server.id, user.id),
     getInferredSessionCount(server.id, user.id),
   ]);
 
@@ -197,7 +197,11 @@ export default async function User({
         </div>
       )}
       <div className="mt-6 mb-4">
-        <UserSimilarity serverId={server.id} userId={user.id} />
+        <UserSimilarity
+          serverId={server.id}
+          userId={user.id}
+          viewerUserId={viewerUserId}
+        />
       </div>
       {(isCurrentUser || isAdmin) && (
         <div className="mb-4">
@@ -214,7 +218,7 @@ export default async function User({
         server={server}
         data={userHistory}
         hideUserColumn={true}
-        users={users.map((u) => ({ id: u.id, name: u.name }))}
+        users={[{ id: user.id, name: user.name }]}
         deviceNames={deviceNames}
         clientNames={clientNames}
         playMethods={playMethods}

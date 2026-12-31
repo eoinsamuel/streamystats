@@ -24,7 +24,10 @@ import type {
   LocationEntry,
   UserFingerprint,
 } from "@/lib/db/locations";
-import { resolveAnomaly, unresolveAnomaly } from "@/lib/db/locations";
+import {
+  resolveAnomalyAction,
+  unresolveAnomalyAction,
+} from "@/lib/security-actions";
 
 interface UserSecurityContentProps {
   serverId: number;
@@ -35,6 +38,7 @@ interface UserSecurityContentProps {
   anomalies: Anomaly[];
   unresolvedCount: number;
   weekHistogram: Record<number, number>;
+  allTimeHistogram: Record<number, number>;
 }
 
 export function UserSecurityContent({
@@ -46,19 +50,20 @@ export function UserSecurityContent({
   anomalies,
   unresolvedCount,
   weekHistogram,
+  allTimeHistogram,
 }: UserSecurityContentProps) {
   const router = useRouter();
   const [_isPending, startTransition] = useTransition();
 
   const handleResolve = async (anomalyId: number, note?: string) => {
-    await resolveAnomaly(serverId, anomalyId, { resolutionNote: note });
+    await resolveAnomalyAction(serverId, anomalyId, { resolutionNote: note });
     startTransition(() => {
       router.refresh();
     });
   };
 
   const handleUnresolve = async (anomalyId: number) => {
-    await unresolveAnomaly(serverId, anomalyId);
+    await unresolveAnomalyAction(serverId, anomalyId);
     startTransition(() => {
       router.refresh();
     });
@@ -168,7 +173,7 @@ export function UserSecurityContent({
         )}
 
         <ActivityHeatmap
-          allTimeHistogram={fingerprint?.hourHistogram || {}}
+          allTimeHistogram={allTimeHistogram}
           weekHistogram={weekHistogram}
         />
 

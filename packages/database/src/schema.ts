@@ -13,6 +13,7 @@ import {
   unique,
   customType,
   primaryKey,
+  foreignKey,
 } from "drizzle-orm/pg-core";
 
 // Custom vector type that supports variable dimensions
@@ -172,7 +173,7 @@ export const servers = pgTable(
 export const libraries = pgTable(
   "libraries",
   {
-    id: text("id").primaryKey(), // External library ID from server
+    id: text("id").notNull(), // External library ID from server
     name: text("name").notNull(),
     type: text("type").notNull(), // Movie, TV, Music, etc.
     serverId: integer("server_id")
@@ -182,6 +183,7 @@ export const libraries = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
+    primaryKey({ columns: [table.serverId, table.id] }),
     index("libraries_server_id_idx").on(table.serverId),
   ]
 );
@@ -289,15 +291,43 @@ export const users = pgTable(
   },
   (table) => [
     index("users_server_id_idx").on(table.serverId),
+    unique("users_server_id_id_unique").on(table.serverId, table.id),
     index("users_search_vector_idx").using("gin", table.searchVector),
   ]
 );
 
 // Activities table - user activities and server events
+// Retired external IDs remain mapped so sync/import cannot recreate an account.
+export const userMerges = pgTable("user_merges", {
+  serverId: integer("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
+  sourceUserId: text("source_user_id").notNull(),
+  sourceName: text("source_name").notNull(),
+  targetUserId: text("target_user_id").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.serverId, table.sourceUserId] }),
+  foreignKey({ columns: [table.serverId, table.targetUserId], foreignColumns: [users.serverId, users.id], name: "user_merges_target_fk" }).onDelete("cascade"),
+]);
+
+export const userMergeAudit = pgTable("user_merge_audit", {
+  id: serial("id").primaryKey(),
+  serverId: integer("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
+  operationId: text("operation_id").notNull(),
+  actorId: text("actor_id").notNull(),
+  actorName: text("actor_name").notNull(),
+  requestHash: text("request_hash").notNull(),
+  sourceUserId: text("source_user_id").notNull(),
+  sourceName: text("source_name").notNull(),
+  targetUserId: text("target_user_id").notNull(),
+  targetName: text("target_name").notNull(),
+  transferred: jsonb("transferred").$type<Record<string, number>>().notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [unique("user_merge_audit_operation_unique").on(table.serverId, table.operationId)]);
+
 export const activities = pgTable(
   "activities",
   {
-    id: text("id").primaryKey(), // External activity ID from server
+    id: text("id").notNull(), // External activity ID, counted per server by Jellyfin
     name: text("name").notNull(),
     shortOverview: text("short_overview"),
     type: text("type").notNull(), // ActivityType enum from server
@@ -314,6 +344,7 @@ export const activities = pgTable(
     searchVector: tsvector("search_vector"),
   },
   (table) => [
+    primaryKey({ columns: [table.serverId, table.id] }),
     index("activities_server_id_idx").on(table.serverId),
     index("activities_server_date_idx").on(table.serverId, table.date),
     index("activities_search_vector_idx").using("gin", table.searchVector),
@@ -366,13 +397,11 @@ export const items = pgTable(
   "items",
   {
     // Primary key and relationships
-    id: text("id").primaryKey(),
+    id: text("id").notNull(),
     serverId: integer("server_id")
       .notNull()
       .references(() => servers.id, { onDelete: "cascade" }),
-    libraryId: text("library_id")
-      .notNull()
-      .references(() => libraries.id, { onDelete: "cascade" }),
+    libraryId: text("library_id").notNull(),
 
     // Core metadata fields
     name: text("name").notNull(),
@@ -469,6 +498,12 @@ export const items = pgTable(
   // CREATE INDEX items_embedding_idx ON items USING hnsw ((embedding::vector(N)) vector_cosine_ops)
   // WHERE vector_dims(embedding) = N;
   (table) => [
+    foreignKey({
+      name: "items_libraries_server_fk",
+      columns: [table.serverId, table.libraryId],
+      foreignColumns: [libraries.serverId, libraries.id],
+    }).onDelete("cascade"),
+    primaryKey({ columns: [table.serverId, table.id] }),
     index("items_server_type_idx").on(table.serverId, table.type),
     index("items_series_id_idx").on(table.seriesId),
     index("items_library_id_idx").on(table.libraryId),
@@ -480,10 +515,8 @@ export const items = pgTable(
 export const mediaSources = pgTable(
   "media_sources",
   {
-    id: text("id").primaryKey(), // MediaSource ID from Jellyfin
-    itemId: text("item_id")
-      .notNull()
-      .references(() => items.id, { onDelete: "cascade" }),
+    id: text("id").notNull(), // MediaSource ID from Jellyfin
+    itemId: text("item_id").notNull(),
     serverId: integer("server_id")
       .notNull()
       .references(() => servers.id, { onDelete: "cascade" }),
@@ -504,6 +537,12 @@ export const mediaSources = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
+    foreignKey({
+      name: "media_sources_items_server_fk",
+      columns: [table.serverId, table.itemId],
+      foreignColumns: [items.serverId, items.id],
+    }).onDelete("cascade"),
+    primaryKey({ columns: [table.serverId, table.id] }),
     index("media_sources_item_id_idx").on(table.itemId),
     index("media_sources_server_id_idx").on(table.serverId),
   ]
@@ -521,9 +560,7 @@ export const sessions = pgTable(
     userId: text("user_id").references(() => users.id, {
       onDelete: "set null",
     }),
-    itemId: text("item_id").references(() => items.id, {
-      onDelete: "set null",
-    }),
+    itemId: text("item_id"),
 
     // User information
     userName: text("user_name").notNull(),
@@ -612,6 +649,12 @@ export const sessions = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
+    // Migration limits SET NULL to item_id, preserving the session server.
+    foreignKey({
+      name: "sessions_items_server_fk",
+      columns: [table.serverId, table.itemId],
+      foreignColumns: [items.serverId, items.id],
+    }).onDelete("set null"),
     // Performance indexes for common query patterns
     index("sessions_server_user_idx").on(table.serverId, table.userId),
     index("sessions_server_item_idx").on(table.serverId, table.itemId),
@@ -660,12 +703,15 @@ export const hiddenRecommendations = pgTable(
       .references(() => servers.id, { onDelete: "cascade" })
       .notNull(),
     userId: text("user_id").notNull(), // Jellyfin user ID
-    itemId: text("item_id")
-      .references(() => items.id, { onDelete: "cascade" })
-      .notNull(),
+    itemId: text("item_id").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
+    foreignKey({
+      name: "hidden_recommendations_items_server_fk",
+      columns: [table.serverId, table.itemId],
+      foreignColumns: [items.serverId, items.id],
+    }).onDelete("cascade"),
     index("hidden_recommendations_server_user_idx").on(table.serverId, table.userId),
   ]
 );
@@ -675,9 +721,8 @@ export const activityLocations = pgTable(
   "activity_locations",
   {
     id: serial("id").primaryKey(),
-    activityId: text("activity_id")
-      .references(() => activities.id, { onDelete: "cascade" })
-      .notNull(),
+    serverId: integer("server_id").notNull(),
+    activityId: text("activity_id").notNull(),
     ipAddress: text("ip_address").notNull(),
 
     // Geolocation data
@@ -695,6 +740,11 @@ export const activityLocations = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
+    foreignKey({
+      name: "activity_locations_activities_server_fk",
+      columns: [table.serverId, table.activityId],
+      foreignColumns: [activities.serverId, activities.id],
+    }).onDelete("cascade"),
     index("activity_locations_activity_id_idx").on(table.activityId),
     index("activity_locations_ip_address_idx").on(table.ipAddress),
   ]
@@ -775,9 +825,7 @@ export const anomalyEvents = pgTable(
     serverId: integer("server_id")
       .references(() => servers.id, { onDelete: "cascade" })
       .notNull(),
-    activityId: text("activity_id").references(() => activities.id, {
-      onDelete: "set null",
-    }),
+    activityId: text("activity_id"),
 
     // Anomaly classification
     anomalyType: text("anomaly_type").notNull(), // 'impossible_travel', 'new_location', 'concurrent_streams', 'new_device', 'new_country'
@@ -822,6 +870,12 @@ export const anomalyEvents = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
+    // Migration limits SET NULL to activity_id, preserving the anomaly's server.
+    foreignKey({
+      name: "anomaly_events_activities_server_fk",
+      columns: [table.serverId, table.activityId],
+      foreignColumns: [activities.serverId, activities.id],
+    }).onDelete("set null"),
     index("anomaly_events_user_id_idx").on(table.userId),
     index("anomaly_events_server_id_idx").on(table.serverId),
     index("anomaly_events_activity_id_idx").on(table.activityId),
@@ -863,9 +917,7 @@ export const itemPeople = pgTable(
   "item_people",
   {
     id: serial("id").primaryKey(),
-    itemId: text("item_id")
-      .notNull()
-      .references(() => items.id, { onDelete: "cascade" }),
+    itemId: text("item_id").notNull(),
     personId: text("person_id").notNull(),
     serverId: integer("server_id")
       .notNull()
@@ -876,8 +928,13 @@ export const itemPeople = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
+    foreignKey({
+      name: "item_people_items_server_fk",
+      columns: [table.serverId, table.itemId],
+      foreignColumns: [items.serverId, items.id],
+    }).onDelete("cascade"),
     // Unique per item+person+type (same person can be Actor AND Director in same item)
-    unique("item_people_unique").on(table.itemId, table.personId, table.type),
+    unique("item_people_unique").on(table.serverId, table.itemId, table.personId, table.type),
     index("item_people_person_idx").on(table.personId, table.serverId),
     index("item_people_item_idx").on(table.itemId),
     index("item_people_type_idx").on(table.serverId, table.type),
@@ -906,6 +963,7 @@ export const watchlists = pgTable(
     searchVector: tsvector("search_vector"),
   },
   (table) => [
+    unique("watchlists_server_id_id_unique").on(table.serverId, table.id),
     index("watchlists_server_user_idx").on(table.serverId, table.userId),
     index("watchlists_server_public_idx").on(table.serverId, table.isPublic),
     index("watchlists_server_promoted_idx").on(table.serverId, table.isPromoted),
@@ -918,19 +976,52 @@ export const watchlistItems = pgTable(
   "watchlist_items",
   {
     id: serial("id").primaryKey(),
-    watchlistId: integer("watchlist_id")
-      .notNull()
-      .references(() => watchlists.id, { onDelete: "cascade" }),
-    itemId: text("item_id")
-      .notNull()
-      .references(() => items.id, { onDelete: "cascade" }),
+    serverId: integer("server_id").notNull(),
+    watchlistId: integer("watchlist_id").notNull(),
+    itemId: text("item_id").notNull(),
     position: integer("position").notNull().default(0), // For custom ordering
     addedAt: timestamp("added_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
+    foreignKey({
+      name: "watchlist_items_watchlist_server_fk",
+      columns: [table.serverId, table.watchlistId],
+      foreignColumns: [watchlists.serverId, watchlists.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "watchlist_items_items_server_fk",
+      columns: [table.serverId, table.itemId],
+      foreignColumns: [items.serverId, items.id],
+    }).onDelete("cascade"),
     index("watchlist_items_watchlist_idx").on(table.watchlistId),
     index("watchlist_items_item_idx").on(table.itemId),
     unique("watchlist_items_unique").on(table.watchlistId, table.itemId),
+  ]
+);
+
+// Item libraries junction table - every library the sync has seen an item in.
+// Jellyfin lists an item under one ID in each library that has its folder,
+// while items.library_id only has room for one of them.
+export const itemLibraries = pgTable(
+  "item_libraries",
+  {
+    serverId: integer("server_id").notNull(),
+    itemId: text("item_id").notNull(),
+    libraryId: text("library_id").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.serverId, table.itemId, table.libraryId] }),
+    foreignKey({
+      name: "item_libraries_items_server_fk",
+      columns: [table.serverId, table.itemId],
+      foreignColumns: [items.serverId, items.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "item_libraries_libraries_server_fk",
+      columns: [table.serverId, table.libraryId],
+      foreignColumns: [libraries.serverId, libraries.id],
+    }).onDelete("cascade"),
+    index("item_libraries_library_idx").on(table.serverId, table.libraryId),
   ]
 );
 
@@ -998,12 +1089,12 @@ export const itemsRelations = relations(items, ({ one, many }) => ({
     references: [servers.id],
   }),
   library: one(libraries, {
-    fields: [items.libraryId],
-    references: [libraries.id],
+    fields: [items.serverId, items.libraryId],
+    references: [libraries.serverId, libraries.id],
   }),
   parent: one(items, {
-    fields: [items.parentId],
-    references: [items.id],
+    fields: [items.serverId, items.parentId],
+    references: [items.serverId, items.id],
   }),
   sessions: many(sessions),
   hiddenRecommendations: many(hiddenRecommendations),
@@ -1021,8 +1112,8 @@ export const sessionsRelations = relations(sessions, ({ one, many }) => ({
     references: [users.id],
   }),
   item: one(items, {
-    fields: [sessions.itemId],
-    references: [items.id],
+    fields: [sessions.serverId, sessions.itemId],
+    references: [items.serverId, items.id],
   }),
 }));
 
@@ -1030,8 +1121,8 @@ export const activityLocationsRelations = relations(
   activityLocations,
   ({ one }) => ({
     activity: one(activities, {
-      fields: [activityLocations.activityId],
-      references: [activities.id],
+      fields: [activityLocations.serverId, activityLocations.activityId],
+      references: [activities.serverId, activities.id],
     }),
   })
 );
@@ -1060,8 +1151,8 @@ export const anomalyEventsRelations = relations(anomalyEvents, ({ one }) => ({
     references: [servers.id],
   }),
   activity: one(activities, {
-    fields: [anomalyEvents.activityId],
-    references: [activities.id],
+    fields: [anomalyEvents.serverId, anomalyEvents.activityId],
+    references: [activities.serverId, activities.id],
   }),
 }));
 
@@ -1073,8 +1164,8 @@ export const hiddenRecommendationsRelations = relations(
       references: [servers.id],
     }),
     item: one(items, {
-      fields: [hiddenRecommendations.itemId],
-      references: [items.id],
+      fields: [hiddenRecommendations.serverId, hiddenRecommendations.itemId],
+      references: [items.serverId, items.id],
     }),
   })
 );
@@ -1089,12 +1180,12 @@ export const watchlistsRelations = relations(watchlists, ({ one, many }) => ({
 
 export const watchlistItemsRelations = relations(watchlistItems, ({ one }) => ({
   watchlist: one(watchlists, {
-    fields: [watchlistItems.watchlistId],
-    references: [watchlists.id],
+    fields: [watchlistItems.serverId, watchlistItems.watchlistId],
+    references: [watchlists.serverId, watchlists.id],
   }),
   item: one(items, {
-    fields: [watchlistItems.itemId],
-    references: [items.id],
+    fields: [watchlistItems.serverId, watchlistItems.itemId],
+    references: [items.serverId, items.id],
   }),
 }));
 
@@ -1108,8 +1199,8 @@ export const peopleRelations = relations(people, ({ one, many }) => ({
 
 export const itemPeopleRelations = relations(itemPeople, ({ one }) => ({
   item: one(items, {
-    fields: [itemPeople.itemId],
-    references: [items.id],
+    fields: [itemPeople.serverId, itemPeople.itemId],
+    references: [items.serverId, items.id],
   }),
   person: one(people, {
     fields: [itemPeople.personId, itemPeople.serverId],

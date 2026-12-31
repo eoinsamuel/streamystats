@@ -16,6 +16,7 @@ import {
   type JobConfigItem,
 } from "@/app/(app)/servers/[id]/(auth)/settings/jobs/actions";
 import { JobConfigModal } from "@/app/(app)/servers/[id]/(auth)/settings/jobs/JobConfigModal";
+import { FormattedDate } from "@/components/FormattedDate";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -151,10 +152,6 @@ function updateJobFromEvent(
         return job;
     }
   });
-}
-
-function formatTime(dateString: string): string {
-  return new Date(dateString).toLocaleTimeString();
 }
 
 function JobsCardHeader() {
@@ -406,11 +403,18 @@ export function ServerJobStatusCard({
                     </TableCell>
                     <TableCell className="hidden sm:table-cell text-muted-foreground text-sm">
                       {job.state === "running" && job.activeSince && (
-                        <span>Running since {formatTime(job.activeSince)}</span>
+                        <span>
+                          Running since{" "}
+                          <FormattedDate date={job.activeSince} format="time" />
+                        </span>
                       )}
                       {job.state === "scheduled" && job.scheduledFor && (
                         <span>
-                          Scheduled for {formatTime(job.scheduledFor)}
+                          Scheduled for{" "}
+                          <FormattedDate
+                            date={job.scheduledFor}
+                            format="time"
+                          />
                         </span>
                       )}
                       {job.state === "failed" && job.lastError && (
@@ -522,36 +526,38 @@ export function ServerJobStatusCard({
         </CardContent>
       </Card>
 
-      {selectedJob && selectedJob.type === "cron" && (
-        <JobConfigModal
-          open={configModalOpen}
-          onOpenChange={setConfigModalOpen}
-          serverId={serverId}
-          jobKey={selectedJob.key}
-          jobLabel={selectedJob.label}
-          description={selectedJob.description}
-          type="cron"
-          defaultCron={selectedJob.defaultCron!}
-          currentCron={selectedJob.cronExpression ?? null}
-          enabled={selectedJob.enabled}
-          onSave={handleConfigSave}
-        />
-      )}
-      {selectedJob && selectedJob.type === "interval" && (
-        <JobConfigModal
-          open={configModalOpen}
-          onOpenChange={setConfigModalOpen}
-          serverId={serverId}
-          jobKey={selectedJob.key}
-          jobLabel={selectedJob.label}
-          description={selectedJob.description}
-          type="interval"
-          defaultInterval={selectedJob.defaultInterval!}
-          currentInterval={selectedJob.intervalSeconds ?? null}
-          enabled={selectedJob.enabled}
-          onSave={handleConfigSave}
-        />
-      )}
+      {selectedJob?.type === "cron" &&
+        selectedJob.defaultCron !== undefined && (
+          <JobConfigModal
+            open={configModalOpen}
+            onOpenChange={setConfigModalOpen}
+            serverId={serverId}
+            jobKey={selectedJob.key}
+            jobLabel={selectedJob.label}
+            description={selectedJob.description}
+            type="cron"
+            defaultCron={selectedJob.defaultCron}
+            currentCron={selectedJob.cronExpression ?? null}
+            enabled={selectedJob.enabled}
+            onSave={handleConfigSave}
+          />
+        )}
+      {selectedJob?.type === "interval" &&
+        selectedJob.defaultInterval !== undefined && (
+          <JobConfigModal
+            open={configModalOpen}
+            onOpenChange={setConfigModalOpen}
+            serverId={serverId}
+            jobKey={selectedJob.key}
+            jobLabel={selectedJob.label}
+            description={selectedJob.description}
+            type="interval"
+            defaultInterval={selectedJob.defaultInterval}
+            currentInterval={selectedJob.intervalSeconds ?? null}
+            enabled={selectedJob.enabled}
+            onSave={handleConfigSave}
+          />
+        )}
     </>
   );
 }

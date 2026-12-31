@@ -1,16 +1,18 @@
-import { db, items, mediaSources, users } from "@streamystats/database";
-import { eq, inArray } from "drizzle-orm";
-import { requireSession } from "@/lib/api-auth";
+import {
+  db,
+  getMergedUserTarget,
+  items,
+  mediaSources,
+  users,
+} from "@streamystats/database";
+import { and, eq, inArray } from "drizzle-orm";
+import { requireAdmin } from "@/lib/api-auth";
 import type { ActiveSession } from "@/lib/db/active-sessions";
 import { getServerWithSecrets } from "@/lib/db/server";
 import { jellyfinHeaders } from "@/lib/jellyfin-auth";
 import { getInternalUrl } from "@/lib/server-url";
 
 export async function GET(request: Request) {
-  // Require valid session to view active sessions
-  const { error, session } = await requireSession();
-  if (error) return error;
-
   const { searchParams } = new URL(request.url);
   const serverId = searchParams.get("serverId");
 
@@ -18,13 +20,9 @@ export async function GET(request: Request) {
     return new Response("Server ID is required", { status: 400 });
   }
 
-  // Verify user is accessing their own server's sessions
-  if (session.serverId !== Number(serverId)) {
-    return new Response(
-      JSON.stringify({ error: "Access denied to this server's sessions" }),
-      { status: 403, headers: { "Content-Type": "application/json" } },
-    );
-  }
+  // This lists what everyone is watching, with their IP addresses
+  const { error } = await requireAdmin(serverId);
+  if (error) return error;
 
   const server = await getServerWithSecrets({ serverId });
 
@@ -124,7 +122,11 @@ export async function GET(request: Request) {
 
   try {
     const activeSessions = (
-      await Promise.all(jellyfinSessions.map(mapJellyfinSessionToActiveSession))
+      await Promise.all(
+        jellyfinSessions.map((entry) =>
+          mapJellyfinSessionToActiveSession(entry, server.id),
+        ),
+      )
     ).filter((session): session is ActiveSession => Boolean(session));
 
     return new Response(JSON.stringify(activeSessions), {
@@ -160,12 +162,17 @@ export async function GET(request: Request) {
  * items whose ids only exist as media source ids on the listed item, so a
  * session playing one is mapped back through media_sources.
  */
-async function findItemForPlayback(
-  nowPlayingItemId: string,
-  mediaSourceId?: string,
-) {
+async function findItemForPlayback({
+  serverId,
+  nowPlayingItemId,
+  mediaSourceId,
+}: {
+  serverId: number;
+  nowPlayingItemId: string;
+  mediaSourceId?: string;
+}) {
   const direct = await db.query.items.findFirst({
-    where: eq(items.id, nowPlayingItemId),
+    where: and(eq(items.id, nowPlayingItemId), eq(items.serverId, serverId)),
   });
   if (direct) return direct;
 
@@ -175,13 +182,18 @@ async function findItemForPlayback(
   const source = await db
     .select({ itemId: mediaSources.itemId })
     .from(mediaSources)
-    .where(inArray(mediaSources.id, candidates))
+    .where(
+      and(
+        inArray(mediaSources.id, candidates),
+        eq(mediaSources.serverId, serverId),
+      ),
+    )
     .limit(1);
   if (source.length === 0) return null;
 
   return (
     (await db.query.items.findFirst({
-      where: eq(items.id, source[0].itemId),
+      where: and(eq(items.id, source[0].itemId), eq(items.serverId, serverId)),
     })) ?? null
   );
 }
@@ -191,23 +203,28 @@ async function findItemForPlayback(
  */
 async function mapJellyfinSessionToActiveSession(
   session: JellyfinSession,
+  serverId: number,
 ): Promise<ActiveSession | null> {
   // Skip sessions without NowPlayingItem
   if (!session.NowPlayingItem) {
     return null;
   }
 
-  const item = await findItemForPlayback(
-    session.NowPlayingItem.Id,
-    session.PlayState?.MediaSourceId,
-  );
+  const item = await findItemForPlayback({
+    serverId,
+    nowPlayingItemId: session.NowPlayingItem.Id,
+    mediaSourceId: session.PlayState?.MediaSourceId,
+  });
 
   if (!item) {
     return null;
   }
 
+  const userId =
+    (await getMergedUserTarget({ serverId, userId: session.UserId })) ??
+    session.UserId;
   const user = await db.query.users.findFirst({
-    where: eq(users.id, session.UserId),
+    where: and(eq(users.id, userId), eq(users.serverId, serverId)),
   });
 
   const positionTicks = session.PlayState.PositionTicks;

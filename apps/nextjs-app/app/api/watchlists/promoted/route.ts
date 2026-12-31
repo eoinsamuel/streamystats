@@ -1,8 +1,5 @@
 import type { NextRequest } from "next/server";
-import {
-  authenticateMediaBrowser,
-  validateJellyfinToken,
-} from "@/lib/api-auth";
+import { authenticateMediaBrowserForServer } from "@/lib/api-auth";
 import {
   hasServerIdentifier,
   parseServerIdentifier,
@@ -75,8 +72,8 @@ export async function GET(request: NextRequest) {
   }
 
   // Authenticate via MediaBrowser token
-  const mediaBrowserAuth = await authenticateMediaBrowser(request);
-  if (!mediaBrowserAuth) {
+  const session = await authenticateMediaBrowserForServer({ request, server });
+  if (!session) {
     return jsonResponse(
       {
         error: "Unauthorized",
@@ -87,34 +84,6 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  // Verify the authenticated server matches the requested server
-  if (mediaBrowserAuth.server.id !== server.id) {
-    const authHeader = request.headers.get("authorization");
-    const tokenMatch = authHeader?.match(/Token="([^"]*)"/i);
-    const token = tokenMatch?.[1];
-
-    if (token) {
-      const userInfo = await validateJellyfinToken(server.url, token);
-      if (!userInfo) {
-        return jsonResponse(
-          {
-            error: "Unauthorized",
-            message: "Token is not valid for the requested server.",
-          },
-          401,
-        );
-      }
-    } else {
-      return jsonResponse(
-        {
-          error: "Unauthorized",
-          message: "Token is not valid for the requested server.",
-        },
-        401,
-      );
-    }
-  }
-
   const format = searchParams.get("format") || "full";
   const limitRaw = searchParams.get("limit");
   const limit = Math.min(
@@ -123,7 +92,11 @@ export async function GET(request: NextRequest) {
   );
   const includePreview = searchParams.get("includePreview") !== "false";
 
-  const watchlists = await getPromotedWatchlists({ serverId: server.id });
+  const viewerUserId = session.isAdmin ? undefined : session.id;
+  const watchlists = await getPromotedWatchlists({
+    serverId: server.id,
+    viewerUserId,
+  });
   const limitedWatchlists = watchlists.slice(0, limit);
 
   // Return IDs-only format
@@ -142,6 +115,8 @@ export async function GET(request: NextRequest) {
         limitedWatchlists.map(async (w) => {
           const previewItems = await getWatchlistPreviewItems({
             watchlistId: w.id,
+            serverId: server.id,
+            viewerUserId,
           });
           return {
             ...w,

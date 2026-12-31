@@ -12,7 +12,8 @@ import {
   sum,
 } from "drizzle-orm";
 import type { NextRequest } from "next/server";
-import type { ItemUserStats } from "@/lib/db/items";
+import { getStatisticsExclusions } from "@/lib/db/exclusions";
+import { getPlayedItemIds, type ItemUserStats } from "@/lib/db/items";
 import { getServer } from "@/lib/db/server";
 import { isUserAdmin } from "@/lib/db/users";
 
@@ -26,7 +27,7 @@ export async function GET(
 ) {
   const { serverId, itemId } = await params;
 
-  const isAdmin = await isUserAdmin();
+  const isAdmin = await isUserAdmin(serverId);
   if (!isAdmin) {
     return new Response(
       JSON.stringify({
@@ -71,7 +72,7 @@ export async function GET(
   const sortOrder = (searchParams.get("sortOrder") || "desc") as "asc" | "desc";
 
   const item = await db.query.items.findFirst({
-    where: eq(items.id, itemId),
+    where: and(eq(items.id, itemId), eq(items.serverId, Number(serverId))),
   });
 
   if (!item) {
@@ -102,36 +103,37 @@ export async function GET(
     );
   }
 
-  let itemIdsToQuery: string[] = [itemId];
+  const itemIdsToQuery = await getPlayedItemIds({
+    serverId: item.serverId,
+    item,
+  });
 
-  // If it's a series, get all episode IDs
-  if (item.type === "Series") {
-    const episodes = await db
-      .select({ id: items.id })
-      .from(items)
-      .where(and(eq(items.type, "Episode"), eq(items.seriesId, itemId)));
-
-    itemIdsToQuery = episodes.map((ep) => ep.id);
-
-    if (itemIdsToQuery.length === 0) {
-      return new Response(
-        JSON.stringify({
-          data: [],
-          pagination: { page, pageSize, total: 0, totalPages: 0 },
-        }),
-        {
-          status: 200,
-          headers: {
-            "Content-Type": "application/json",
-            "Cache-Control": "private, max-age=60",
-          },
+  if (itemIdsToQuery.length === 0) {
+    return new Response(
+      JSON.stringify({
+        data: [],
+        pagination: { page, pageSize, total: 0, totalPages: 0 },
+      }),
+      {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "private, max-age=60",
         },
-      );
-    }
+      },
+    );
   }
 
-  // Build WHERE conditions
-  const whereConditions = [inArray(sessions.itemId, itemIdsToQuery)];
+  // Same plays as the page's viewer count: Jellyfin item ids can repeat across
+  // servers, and excluded users are left out.
+  const { userExclusion } = await getStatisticsExclusions(item.serverId);
+  const whereConditions: SQL[] = [
+    eq(sessions.serverId, item.serverId),
+    inArray(sessions.itemId, itemIdsToQuery),
+  ];
+  if (userExclusion) {
+    whereConditions.push(userExclusion);
+  }
 
   if (search) {
     whereConditions.push(like(users.name, `%${search.trim()}%`));

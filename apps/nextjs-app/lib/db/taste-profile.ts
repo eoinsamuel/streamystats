@@ -1,11 +1,11 @@
-"use server";
-
 import "server-only";
 
 import { db, items, sessions } from "@streamystats/database";
 import { and, desc, eq, isNotNull, sql, sum } from "drizzle-orm";
-import { cacheLife } from "next/cache";
+import { cacheLife, cacheTag } from "next/cache";
+import { getStatisticsExclusions } from "./exclusions";
 import { isBetterDisplayName, normalizeGenre } from "./genres";
+import { genresOrSeriesGenres } from "./item-genres";
 
 export interface TasteProfile {
   userId: string;
@@ -107,8 +107,10 @@ export async function getUserTasteProfile(
   serverId: number,
   userId: string,
   userName: string,
+  viewerUserId?: string,
 ): Promise<TasteProfile> {
   "use cache";
+  cacheTag("user-analytics");
   cacheLife("days");
 
   // Get total watch time from ALL sessions (not just ones with embeddings)
@@ -143,27 +145,36 @@ export async function getUserTasteProfile(
 
   const totalItemCount = Number(totalItemsResult[0]?.count) || 0;
 
+  const { itemLibraryExclusion } = await getStatisticsExclusions(
+    serverId,
+    viewerUserId,
+  );
+
   // Get items WITH embeddings for fingerprint generation
   const watchedItems = await db
     .select({
       id: items.id,
       name: items.name,
       type: items.type,
-      genres: items.genres,
+      genres: genresOrSeriesGenres,
       embedding: items.embedding,
       watchTime: sum(sessions.playDuration).as("watchTime"),
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(
       and(
         eq(sessions.serverId, serverId),
         eq(sessions.userId, userId),
         isNotNull(items.embedding),
         isNotNull(sessions.playDuration),
+        itemLibraryExclusion,
       ),
     )
-    .groupBy(items.id)
+    .groupBy(items.serverId, items.id)
     .orderBy(desc(sum(sessions.playDuration)))
     .limit(100);
 

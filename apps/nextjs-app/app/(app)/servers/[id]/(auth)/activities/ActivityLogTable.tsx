@@ -4,19 +4,23 @@ import type { Activity, User } from "@streamystats/database/schema";
 import {
   type ColumnDef,
   type ColumnFiltersState,
+  type ColumnVisibilityState,
+  columnFilteringFeature,
+  columnVisibilityFeature,
+  createFilteredRowModel,
+  createPaginatedRowModel,
   flexRender,
-  getCoreRowModel,
-  getFilteredRowModel,
-  getPaginationRowModel,
+  rowPaginationFeature,
+  rowSelectionFeature,
+  rowSortingFeature,
   type SortingState,
-  useReactTable,
-  type VisibilityState,
+  tableFeatures,
+  useTable,
 } from "@tanstack/react-table";
 import { ArrowUpDown, ChevronDown } from "lucide-react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import * as React from "react";
-import { useDebounce } from "use-debounce";
 import { FormattedDate } from "@/components/FormattedDate";
 import JellyfinAvatar from "@/components/JellyfinAvatar";
 import { Button } from "@/components/ui/button";
@@ -37,8 +41,23 @@ import {
 } from "@/components/ui/table";
 import { usePersistantState } from "@/hooks/usePersistantState";
 import { useQueryParams } from "@/hooks/useQueryParams";
+import { useUrlSearch } from "@/hooks/useUrlSearch";
+import { autoFilterFns } from "@/lib/table-features";
 import type { ServerPublic } from "@/lib/types";
 import { ActivityFilters } from "./ActivityFilters";
+
+// Kept outside the component so the table gets the same features object on
+// every render, as v9 expects.
+const features = tableFeatures({
+  columnFilteringFeature,
+  columnVisibilityFeature,
+  rowPaginationFeature,
+  rowSelectionFeature,
+  rowSortingFeature,
+  filteredRowModel: createFilteredRowModel(),
+  paginatedRowModel: createPaginatedRowModel(),
+  filterFns: autoFilterFns,
+});
 
 interface PaginatedActivities {
   data: Activity[];
@@ -72,28 +91,19 @@ export function ActivityLogTable({
   const currentSortOrder = searchParams.get("sort_order") || "";
   const currentSearch = searchParams.get("search") || "";
 
-  // Local state for search input before debouncing
-  const [searchInput, setSearchInput] = React.useState<string>(currentSearch);
-  const [debouncedSearch] = useDebounce(searchInput, 500);
+  const [searchInput, setSearchInput] = useUrlSearch({
+    currentSearch,
+    updateQueryParams,
+  });
 
   const [columnFilters, setColumnFilters] = React.useState<ColumnFiltersState>(
     [],
   );
   const [columnVisibility, setColumnVisibility, _isLoadingVisibility] =
-    usePersistantState<VisibilityState>(
+    usePersistantState<ColumnVisibilityState>(
       `activities-column-visibility-${server.id}`,
       {},
     );
-
-  // Update URL when debounced search changes
-  React.useEffect(() => {
-    if (debouncedSearch !== currentSearch) {
-      updateQueryParams({
-        search: debouncedSearch || null,
-        page: "1", // Reset to first page on search change
-      });
-    }
-  }, [debouncedSearch]);
 
   // Create sorting state based on URL parameters
   const sorting: SortingState = currentSortBy
@@ -115,7 +125,7 @@ export function ActivityLogTable({
     }
   };
 
-  const columns: ColumnDef<Activity>[] = [
+  const columns: ColumnDef<typeof features, Activity>[] = [
     {
       accessorKey: "name",
       header: () => {
@@ -198,13 +208,11 @@ export function ActivityLogTable({
     },
   ];
 
-  const table = useReactTable({
+  const table = useTable({
+    features,
     data: data?.data || [],
     columns,
     onColumnFiltersChange: setColumnFilters,
-    getCoreRowModel: getCoreRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
-    getFilteredRowModel: getFilteredRowModel(),
     onColumnVisibilityChange: setColumnVisibility,
     state: {
       sorting,

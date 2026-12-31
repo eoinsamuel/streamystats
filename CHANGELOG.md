@@ -1,5 +1,195 @@
 # Changelog
 
+## [2.23.9](https://github.com/fredrikburmester/streamystats/compare/v2.23.8...v2.23.9) (2026-12-31)
+
+
+### Bug Fixes
+
+* check access on pages with other people's data ([#705](https://github.com/fredrikburmester/streamystats/issues/705)) ([2930096](https://github.com/fredrikburmester/streamystats/commit/29300960b5b6c1305fece209da789111042fa116))
+* close the menu on phones when a link in it is tapped ([#704](https://github.com/fredrikburmester/streamystats/issues/704)) ([6de5248](https://github.com/fredrikburmester/streamystats/commit/6de5248f451d325d3976385fdb617ec765ffa3ed))
+
+## [2.23.8](https://github.com/fredrikburmester/streamystats/compare/v2.23.7...v2.23.8) (2026-12-30)
+
+
+### Bug Fixes
+
+* call the wrapped list by watch time most watched ([e6e4376](https://github.com/fredrikburmester/streamystats/commit/e6e43760d2fac43c95e0db6bf5e82ca5ff3b4565))
+* count plays of removed titles on a person's page ([d7274fd](https://github.com/fredrikburmester/streamystats/commit/d7274fd4bd7f9f95963fa3f111129340b4a0fa0b))
+* credit actors and directors only with the episodes they are in ([da711b1](https://github.com/fredrikburmester/streamystats/commit/da711b1da256b8c604afb74d26510586bb51ab18))
+* embed the other titles when some can't be embedded ([2ec11e6](https://github.com/fredrikburmester/streamystats/commit/2ec11e6c41451a4ae754792f23cff602f85b2297))
+* filter the history by the days the charts show ([29df3ce](https://github.com/fredrikburmester/streamystats/commit/29df3ced4237ae73d61b4869d808515d3e47df06))
+* find series by name in a user's history ([325e794](https://github.com/fredrikburmester/streamystats/commit/325e794d228f7e4daf4582454ef43ca9623d969f))
+* keep recurring syncs from piling up in the queue ([519bfc5](https://github.com/fredrikburmester/streamystats/commit/519bfc575134b62c79abd7278efe9f1fd813cd51))
+* keep the security map below the mobile menu ([a8207ab](https://github.com/fredrikburmester/streamystats/commit/a8207ab6b2c3e4dca024a13fe45f3767e448b2f0))
+* let a public address be set for proxies that hide it ([628c8d0](https://github.com/fredrikburmester/streamystats/commit/628c8d044b096ed97c29ef4319820de477adcccd))
+* link actors in the breadcrumb to the people page ([54b15d3](https://github.com/fredrikburmester/streamystats/commit/54b15d34aa4853141236ce3052e944667d74d1bf))
+* open the history when a day in the chart is clicked ([5f32f06](https://github.com/fredrikburmester/streamystats/commit/5f32f06152b01c8e47f45c087a47306a575cd008))
+* recommend series as well as movies in the chat ([07f34e5](https://github.com/fredrikburmester/streamystats/commit/07f34e5ca3de2a79b14b870a905d220bd037575c))
+* render the side menu the same on the server and on phones ([cc783a9](https://github.com/fredrikburmester/streamystats/commit/cc783a9063d51594d1696aa3382ea622a3e8fa99))
+* show a library's items when its name is clicked ([693e8d0](https://github.com/fredrikburmester/streamystats/commit/693e8d04e0fbfa67c9520b789048d9828b9ae46b))
+* show album art square, with a music icon when there is none ([d86e45a](https://github.com/fredrikburmester/streamystats/commit/d86e45a2f7424cd38a67f74675cbb6b5d3217fcb))
+* show that the people page is loading ([137dad5](https://github.com/fredrikburmester/streamystats/commit/137dad5fa8518f9ba4c51e21eb8fd4f1a261725d))
+* split statistics into days and hours in the server's time zone ([7dd2f17](https://github.com/fredrikburmester/streamystats/commit/7dd2f1748092fe7ed5c60708639a9f7614b2c63f))
+* stop counting resumed plays as rewatches in wrapped ([c38510b](https://github.com/fredrikburmester/streamystats/commit/c38510b6294e0aa2cb0229b8042fdde0fc17bff0))
+* stop recommending watched series that were added again ([543050d](https://github.com/fredrikburmester/streamystats/commit/543050dd54ff089faad5184fd3250c62aa6fc0dd))
+* use the current location data in the all-in-one image ([9a9050a](https://github.com/fredrikburmester/streamystats/commit/9a9050a49797d8659bc712e80e434f269b91cfd6))
+* use the genres of the series for episodes without any ([6865bd6](https://github.com/fredrikburmester/streamystats/commit/6865bd63df1829ac0e84da134298673bf54ed918))
+
+## [2.23.7](https://github.com/fredrikburmester/streamystats/compare/v2.23.6...v2.23.7) (2026-12-30)
+
+
+### Bug Fixes
+
+* keep each server's activities apart ([#693](https://github.com/fredrikburmester/streamystats/issues/693)) ([a8a21ee](https://github.com/fredrikburmester/streamystats/commit/a8a21eed7760d9bc1fb327e7ecd97cba370a342e))
+
+
+### Performance Improvements
+
+* load the library table faster and add up episode plays for series ([#694](https://github.com/fredrikburmester/streamystats/issues/694)) ([b4fc460](https://github.com/fredrikburmester/streamystats/commit/b4fc460d20bf7be9448637b8545e806d93840da9))
+
+## [2.23.6](https://github.com/fredrikburmester/streamystats/compare/v2.23.5...v2.23.6) (2026-12-30)
+
+
+### Bug Fixes
+
+* apply library access to wrapped cards ([d7354d2](https://github.com/fredrikburmester/streamystats/commit/d7354d294544d54e2b14d11a6070457158361890))
+* clear syncs that a restart cut off ([c7db103](https://github.com/fredrikburmester/streamystats/commit/c7db10360258199c1054aa6d204750072e40dc51))
+* end the watch time chart on the chosen day ([abaf84b](https://github.com/fredrikburmester/streamystats/commit/abaf84b512d83d156647214e1955b45b1345766b))
+* forget cached results when another account signs in ([bf835e7](https://github.com/fredrikburmester/streamystats/commit/bf835e748f236563b62138a345073b7e2b6a6766))
+* import every play from a Jellystat backup ([d258299](https://github.com/fredrikburmester/streamystats/commit/d2582995c56776348a8702e40ee270cd5d9cd4f0))
+* keep items and watch history when a library is renamed or removed ([60b3a95](https://github.com/fredrikburmester/streamystats/commit/60b3a9519b702f37e3ea3906964eca39e8b979d3))
+* keep the update notice from covering buttons ([511ca62](https://github.com/fredrikburmester/streamystats/commit/511ca62a756d8095f5ce694e6f89aa0733908cf0))
+* keep watch history on the title that was played ([#674](https://github.com/fredrikburmester/streamystats/issues/674)) ([912de6b](https://github.com/fredrikburmester/streamystats/commit/912de6b94bbe12c9cd9378323c511b9fe25858c8))
+* only list titles from libraries the viewer can access ([7cb0531](https://github.com/fredrikburmester/streamystats/commit/7cb0531ae9fe6b9af2f1b3eb0007c9d8698651cf))
+* read Playback Reporting times in the zone Jellyfin runs in ([24b3770](https://github.com/fredrikburmester/streamystats/commit/24b3770ed4012059d1fc15b842c9eb54b6fcdecc))
+* remove schedule settings that did nothing from the compose files ([38a5d5b](https://github.com/fredrikburmester/streamystats/commit/38a5d5bafa2fe0905bbf7b0137c1d64100bbeb66))
+* report a refused server and accept an empty internal URL ([db2603a](https://github.com/fredrikburmester/streamystats/commit/db2603a4ee8b7ac523b96a10345e170ac02bc49e))
+* schedule recurring syncs for servers added through setup ([9a1b2ee](https://github.com/fredrikburmester/streamystats/commit/9a1b2eeae546b1962ad06cec1058a7df3505510c))
+* show all times in the server's time zone ([9a2dc9e](https://github.com/fredrikburmester/streamystats/commit/9a2dc9e06e267bd705b58e1506506a3d0879cb42))
+* show the title in Wrapped when its picture is gone ([99e5c8e](https://github.com/fredrikburmester/streamystats/commit/99e5c8e589856ca94367afdd1891dc3b5ef85b9f))
+* stop dashboard lists from retrying nonstop when loading more fails ([6fdb52e](https://github.com/fredrikburmester/streamystats/commit/6fdb52e79da71d042287eb7f22de04c445294515))
+* use the internal URL during setup ([2f4e924](https://github.com/fredrikburmester/streamystats/commit/2f4e924d5d0606769672f0d59db1eaf267e89baf))
+
+
+### Performance Improvements
+
+* make global search use its indexes and rank titles first ([5333170](https://github.com/fredrikburmester/streamystats/commit/53331706f6a6787c62357ec78f156c2c662cbb57))
+
+## [2.23.5](https://github.com/fredrikburmester/streamystats/compare/v2.23.4...v2.23.5) (2026-12-30)
+
+
+### Bug Fixes
+
+* keep other servers and excluded users out of item viewers and stats ([#676](https://github.com/fredrikburmester/streamystats/issues/676)) ([73b24e6](https://github.com/fredrikburmester/streamystats/commit/73b24e653180a48ce014aad872f556b52dee22cd))
+* keep plays across restarts and failed saves ([#677](https://github.com/fredrikburmester/streamystats/issues/677)) ([5044b12](https://github.com/fredrikburmester/streamystats/commit/5044b12ecf80eac1f5bf8d37ed9da8dd53b5b4f1))
+
+## [2.23.4](https://github.com/fredrikburmester/streamystats/compare/v2.23.3...v2.23.4) (2026-12-30)
+
+
+### Bug Fixes
+
+* keep plays whole and stop counting silent players ([#673](https://github.com/fredrikburmester/streamystats/issues/673)) ([7aef84b](https://github.com/fredrikburmester/streamystats/commit/7aef84b735f2fe517d8a5aa9401e79f8944734d8))
+
+## [2.23.3](https://github.com/fredrikburmester/streamystats/compare/v2.23.2...v2.23.3) (2026-12-30)
+
+
+### Bug Fixes
+
+* add up episode plays on season pages ([#671](https://github.com/fredrikburmester/streamystats/issues/671)) ([1ed4cd0](https://github.com/fredrikburmester/streamystats/commit/1ed4cd0ea73221726e1d479467f1b0872afaf622))
+
+## [2.23.2](https://github.com/fredrikburmester/streamystats/compare/v2.23.1...v2.23.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* scope stats queries to the signed-in user ([#669](https://github.com/fredrikburmester/streamystats/issues/669)) ([6bc3656](https://github.com/fredrikburmester/streamystats/commit/6bc3656e48b066358208c75e390e9996c0eae048))
+* show the apple icon on the login page ([#661](https://github.com/fredrikburmester/streamystats/issues/661)) ([90a791a](https://github.com/fredrikburmester/streamystats/commit/90a791a3a3b9564315b3153a0ce8c4ec3c4a9945))
+
+## [2.23.1](https://github.com/fredrikburmester/streamystats/compare/v2.23.0...v2.23.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* load session helpers as server-only and tighten static-asset matching ([#659](https://github.com/fredrikburmester/streamystats/issues/659)) ([3ada0ca](https://github.com/fredrikburmester/streamystats/commit/3ada0ca036bb5d556b74485e743aec9e9bb25922))
+
+## [2.23.0](https://github.com/fredrikburmester/streamystats/compare/v2.22.3...v2.23.0) (2026-12-13)
+
+
+### Features
+
+* **chat:** add date range to most watched tools ([#647](https://github.com/fredrikburmester/streamystats/issues/647)) ([5ccb839](https://github.com/fredrikburmester/streamystats/commit/5ccb839bbae9ddc6ab980b364502fed3a345a728))
+
+
+### Bug Fixes
+
+* avoid hydration mismatches and skip image requests for removed items ([#655](https://github.com/fredrikburmester/streamystats/issues/655)) ([f6702a8](https://github.com/fredrikburmester/streamystats/commit/f6702a887c9b9d1895a794135ba42523ffd270ec))
+* **job-server:** update job result rows instead of leaving stale processing entries ([#648](https://github.com/fredrikburmester/streamystats/issues/648)) ([d4bf261](https://github.com/fredrikburmester/streamystats/commit/d4bf2618cd5d4c897ee22272ef3c16b67114219e))
+
+
+### Performance Improvements
+
+* compute user stats in one query and memoize session lookups per request ([#654](https://github.com/fredrikburmester/streamystats/issues/654)) ([fb296d3](https://github.com/fredrikburmester/streamystats/commit/fb296d328a8d3efdd6b45e4e49d614e26a5e4416))
+* keep optimized images across container updates ([#653](https://github.com/fredrikburmester/streamystats/issues/653)) ([4244282](https://github.com/fredrikburmester/streamystats/commit/4244282acf57e37cc6a341a0b91250d313ccceb5))
+* stop sending embeddings and raw item data to the client ([#649](https://github.com/fredrikburmester/streamystats/issues/649)) ([c193e57](https://github.com/fredrikburmester/streamystats/commit/c193e571c8a2b6a2f55a993cf1eb803c2b8eaa5d))
+
+## [2.22.3](https://github.com/fredrikburmester/streamystats/compare/v2.22.2...v2.22.3) (2026-11-13)
+
+
+### Bug Fixes
+
+* **ai:** mistral embeddings and the anthropic base url ([#620](https://github.com/fredrikburmester/streamystats/issues/620)) ([7e2c717](https://github.com/fredrikburmester/streamystats/commit/7e2c717efa93d8f6c32faf63909fdaad16c71f9f))
+* resolve only filtered anomalies and hide deleted episodes ([#621](https://github.com/fredrikburmester/streamystats/issues/621)) ([c874945](https://github.com/fredrikburmester/streamystats/commit/c87494584d3056a623f4cbf83591669695fb4eda))
+* **sync:** store items that have no name in jellyfin ([#619](https://github.com/fredrikburmester/streamystats/issues/619)) ([0f86567](https://github.com/fredrikburmester/streamystats/commit/0f865678fa36585101fafddfad72c1885f0d995f))
+
+## [2.22.2](https://github.com/fredrikburmester/streamystats/compare/v2.22.1...v2.22.2) (2026-11-10)
+
+
+### Bug Fixes
+
+* **exclusions:** keep items that are also in a library that is not excluded ([#616](https://github.com/fredrikburmester/streamystats/issues/616)) ([ac22289](https://github.com/fredrikburmester/streamystats/commit/ac222898ca4497b79b058c56fc1ea2d6336c4186))
+
+## [2.22.1](https://github.com/fredrikburmester/streamystats/compare/v2.22.0...v2.22.1) (2026-11-10)
+
+
+### Bug Fixes
+
+* **auth:** tighten the bearer key check and validate tokens on the internal url ([#614](https://github.com/fredrikburmester/streamystats/issues/614)) ([c56ff6a](https://github.com/fredrikburmester/streamystats/commit/c56ff6a823d054071dfe35498fcb8037fb919f04))
+
+## [2.22.0](https://github.com/fredrikburmester/streamystats/compare/v2.21.1...v2.22.0) (2026-11-10)
+
+
+### Features
+
+* better transcoding charts ([#387](https://github.com/fredrikburmester/streamystats/issues/387)) ([152e57d](https://github.com/fredrikburmester/streamystats/commit/152e57db9daf2988103a8d5d8945c02fac8cca87))
+* read secrets from *_FILE variables in every image ([#591](https://github.com/fredrikburmester/streamystats/issues/591)) ([653595b](https://github.com/fredrikburmester/streamystats/commit/653595b354ec320f38b58cefd44d4fa1f3c16fb7))
+
+## [2.21.1](https://github.com/fredrikburmester/streamystats/compare/v2.21.0...v2.21.1) (2026-11-10)
+
+
+### Bug Fixes
+
+* **auth:** only treat a token as a server api key when jellyfin lists it ([#611](https://github.com/fredrikburmester/streamystats/issues/611)) ([b1c894b](https://github.com/fredrikburmester/streamystats/commit/b1c894ba28e7a2e674c0d76c6998726e80014764))
+
+## [2.21.0](https://github.com/fredrikburmester/streamystats/compare/v2.20.0...v2.21.0) (2026-11-10)
+
+
+### Features
+
+* add Google Gemini chat provider ([#578](https://github.com/fredrikburmester/streamystats/issues/578)) ([31c40d6](https://github.com/fredrikburmester/streamystats/commit/31c40d6dda4a906a8b314e2af375fc0d80f7ceae))
+* log in with Jellyfin Quick Connect ([#595](https://github.com/fredrikburmester/streamystats/issues/595)) ([d2c8005](https://github.com/fredrikburmester/streamystats/commit/d2c80052a4e715d725eaaca12ee9d86c07344060))
+* multi-select history filters with "all except" ([#594](https://github.com/fredrikburmester/streamystats/issues/594)) ([575188b](https://github.com/fredrikburmester/streamystats/commit/575188bb39a9e8ea1efd67154bcbeb851641fc03))
+* permanently merge old user accounts into replacements ([#582](https://github.com/fredrikburmester/streamystats/issues/582)) ([60ec890](https://github.com/fredrikburmester/streamystats/commit/60ec89025347f3d732c6c739a622c18cd3243de3))
+* stack weekday watch time by media type ([#599](https://github.com/fredrikburmester/streamystats/issues/599)) ([db12302](https://github.com/fredrikburmester/streamystats/commit/db12302d8e664c3aea4234615fa7e331ba2ea38a))
+
+
+### Bug Fixes
+
+* **database:** let the user merge migration run a second time ([#610](https://github.com/fredrikburmester/streamystats/issues/610)) ([f4aff94](https://github.com/fredrikburmester/streamystats/commit/f4aff94a71fc5d12b8018b5c0b9bd4192566b11d))
+* enable pgvector iterative scan so filtered similarity searches return full results ([#589](https://github.com/fredrikburmester/streamystats/issues/589)) ([871ad5e](https://github.com/fredrikburmester/streamystats/commit/871ad5e5c82f2ee5c86646315f609f767ac3a9b9))
+* render AI chat item links without blocked labels ([#580](https://github.com/fredrikburmester/streamystats/issues/580)) ([1a154af](https://github.com/fredrikburmester/streamystats/commit/1a154af6e59b5f6a5407f1e18704cc6bd5ac15bf))
+* repair drizzle snapshot chain so db:generate works again ([#588](https://github.com/fredrikburmester/streamystats/issues/588)) ([c85c492](https://github.com/fredrikburmester/streamystats/commit/c85c492b5c86bf6c8272a364b63e94bc4ef0ced7))
+* scope Jellyfin media identities by server ([#583](https://github.com/fredrikburmester/streamystats/issues/583)) ([1f5863e](https://github.com/fredrikburmester/streamystats/commit/1f5863e747398c677c59b4976a33ee8fd432bb5c))
+
 ## [2.20.0](https://github.com/fredrikburmester/streamystats/compare/v2.19.2...v2.20.0) (2026-09-12)
 
 

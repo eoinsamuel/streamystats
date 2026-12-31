@@ -35,8 +35,10 @@ export async function GET(
   }
 
   // Check authorization - user can only generate their own cards, admins can generate any
-  const isAdmin = await isUserAdmin();
-  if (session.id !== userId && !isAdmin) {
+  const isAdmin = await isUserAdmin(serverId);
+  const isOwnCard =
+    session.id === userId && session.serverId === Number(serverId);
+  if (!isOwnCard && !isAdmin) {
     return new Response("Forbidden", { status: 403 });
   }
 
@@ -60,6 +62,7 @@ export async function GET(
     serverId: server.id,
     userId: user.id,
     year: yearNum,
+    viewerUserId: isAdmin ? undefined : session.id,
   });
 
   // Generate the appropriate card

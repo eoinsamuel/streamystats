@@ -4,13 +4,13 @@ import "server-only";
 
 import {
   db,
-  type Item,
   itemPeople,
   items,
   people,
   sessions,
   users,
 } from "@streamystats/database";
+import { fromZonedTime } from "date-fns-tz";
 import {
   and,
   asc,
@@ -27,9 +27,14 @@ import {
   sum,
 } from "drizzle-orm";
 import { cacheLife, cacheTag } from "next/cache";
+import { creditedItemId } from "./episode-credits";
 import { getStatisticsExclusions } from "./exclusions";
 import { getWatchLedger } from "@/lib/ledger/store";
 import { dayKey } from "@/lib/ledger/engine";
+import { genresOrSeriesGenres } from "./item-genres";
+import { countWatches } from "./rewatches";
+import { type ItemSummary, itemSummaryColumns } from "./row-columns";
+import { atTimezone, getServerTimezone } from "./server-time";
 
 // =============================================================================
 // Types
@@ -39,6 +44,8 @@ export interface WrappedParams {
   serverId: number;
   userId: string;
   year: number;
+  /** Undefined for admins, who see every library. */
+  viewerUserId: string | undefined;
 }
 
 export interface WrappedOverview {
@@ -69,7 +76,7 @@ export interface WrappedOverview {
   } | null;
 }
 
-export interface ItemWithStats extends Item {
+export interface ItemWithStats extends ItemSummary {
   totalPlayCount: number;
   totalPlayDuration: number;
 }
@@ -211,10 +218,14 @@ export interface WrappedData {
 // Helper Functions
 // =============================================================================
 
-function getYearDateRange(year: number): { start: Date; end: Date } {
+/** The year as it runs in the server's time zone. */
+function getYearDateRange(
+  year: number,
+  timezone: string,
+): { start: Date; end: Date } {
   return {
-    start: new Date(`${year}-01-01T00:00:00.000Z`),
-    end: new Date(`${year}-12-31T23:59:59.999Z`),
+    start: fromZonedTime(`${year}-01-01T00:00:00.000`, timezone),
+    end: fromZonedTime(`${year}-12-31T23:59:59.999`, timezone),
   };
 }
 
@@ -260,16 +271,21 @@ export async function getWrappedOverview(
   params: WrappedParams,
 ): Promise<WrappedOverview> {
   "use cache";
+  cacheTag("user-analytics");
   getCacheLifeForYear(params.year);
   cacheTag(
     `wrapped-overview-${params.serverId}-${params.userId}-${params.year}`,
   );
 
-  const { serverId, userId, year } = params;
-  const { start, end } = getYearDateRange(year);
+  const { serverId, userId, year, viewerUserId } = params;
+  const timezone = await getServerTimezone(serverId);
+  const { start, end } = getYearDateRange(year, timezone);
+  const startedAt = atTimezone(sessions.startTime, timezone);
 
-  const { userExclusion, itemLibraryExclusion } =
-    await getStatisticsExclusions(serverId);
+  const { userExclusion, itemLibraryExclusion } = await getStatisticsExclusions(
+    serverId,
+    viewerUserId,
+  );
 
   const whereConditions: SQL[] = [
     eq(sessions.serverId, serverId),
@@ -292,10 +308,13 @@ export async function getWrappedOverview(
       totalPlays: count(sessions.id),
       totalWatchTimeSeconds: sum(sessions.playDuration),
       uniqueItems: countDistinct(sessions.itemId),
-      daysWithActivity: sql<number>`COUNT(DISTINCT DATE(${sessions.startTime}))`,
+      daysWithActivity: sql<number>`COUNT(DISTINCT DATE(${startedAt}))`,
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(and(...whereConditions));
 
   // Get first watch
@@ -312,7 +331,10 @@ export async function getWrappedOverview(
       genres: items.genres,
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(and(...whereConditions))
     .orderBy(asc(sessions.startTime))
     .limit(1);
@@ -331,7 +353,10 @@ export async function getWrappedOverview(
       genres: items.genres,
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(and(...whereConditions))
     .orderBy(desc(sessions.startTime))
     .limit(1);
@@ -346,7 +371,12 @@ export async function getWrappedOverview(
     const [seriesResult] = await db
       .select({ genres: items.genres })
       .from(items)
-      .where(eq(items.id, firstWatchResult.seriesId))
+      .where(
+        and(
+          eq(items.id, firstWatchResult.seriesId),
+          eq(items.serverId, Number(serverId)),
+        ),
+      )
       .limit(1);
     firstWatchGenres = seriesResult?.genres ?? null;
   }
@@ -358,7 +388,12 @@ export async function getWrappedOverview(
     const [seriesResult] = await db
       .select({ genres: items.genres })
       .from(items)
-      .where(eq(items.id, lastWatchResult.seriesId))
+      .where(
+        and(
+          eq(items.id, lastWatchResult.seriesId),
+          eq(items.serverId, Number(serverId)),
+        ),
+      )
       .limit(1);
     lastWatchGenres = seriesResult?.genres ?? null;
   }
@@ -403,16 +438,20 @@ export async function getWrappedTopItems(
   limit = 10,
 ): Promise<WrappedTopItems> {
   "use cache";
+  cacheTag("user-analytics");
   getCacheLifeForYear(params.year);
   cacheTag(
     `wrapped-top-items-${params.serverId}-${params.userId}-${params.year}`,
   );
 
-  const { serverId, userId, year } = params;
-  const { start, end } = getYearDateRange(year);
+  const { serverId, userId, year, viewerUserId } = params;
+  const timezone = await getServerTimezone(serverId);
+  const { start, end } = getYearDateRange(year, timezone);
 
-  const { userExclusion, itemLibraryExclusion } =
-    await getStatisticsExclusions(serverId);
+  const { userExclusion, itemLibraryExclusion } = await getStatisticsExclusions(
+    serverId,
+    viewerUserId,
+  );
 
   const whereConditions: SQL[] = [
     eq(sessions.serverId, serverId),
@@ -448,7 +487,10 @@ export async function getWrappedTopItems(
 
   // Fetch all items
   const itemIds = sessionStats.map((stat) => stat.itemId);
-  const itemConditions: SQL[] = [inArray(items.id, itemIds)];
+  const itemConditions: SQL[] = [
+    eq(items.serverId, Number(serverId)),
+    inArray(items.id, itemIds),
+  ];
   if (itemLibraryExclusion) {
     itemConditions.push(itemLibraryExclusion);
   }
@@ -456,7 +498,7 @@ export async function getWrappedTopItems(
   const itemsData =
     itemIds.length > 0
       ? await db
-          .select()
+          .select(itemSummaryColumns)
           .from(items)
           .where(and(...itemConditions))
       : [];
@@ -514,10 +556,11 @@ export async function getWrappedTopItems(
   if (seriesStatsMap.size > 0) {
     const seriesIds = Array.from(seriesStatsMap.keys());
     const seriesItems = await db
-      .select()
+      .select(itemSummaryColumns)
       .from(items)
       .where(
         and(
+          eq(items.serverId, Number(serverId)),
           inArray(items.id, seriesIds),
           eq(items.type, "Series"),
           eq(items.serverId, serverId),
@@ -550,14 +593,18 @@ export async function getWrappedGenreStats(
   params: WrappedParams,
 ): Promise<WrappedGenres> {
   "use cache";
+  cacheTag("user-analytics");
   getCacheLifeForYear(params.year);
   cacheTag(`wrapped-genres-${params.serverId}-${params.userId}-${params.year}`);
 
-  const { serverId, userId, year } = params;
-  const { start, end } = getYearDateRange(year);
+  const { serverId, userId, year, viewerUserId } = params;
+  const timezone = await getServerTimezone(serverId);
+  const { start, end } = getYearDateRange(year, timezone);
 
-  const { userExclusion, itemLibraryExclusion } =
-    await getStatisticsExclusions(serverId);
+  const { userExclusion, itemLibraryExclusion } = await getStatisticsExclusions(
+    serverId,
+    viewerUserId,
+  );
 
   const whereConditions: SQL[] = [
     eq(sessions.serverId, serverId),
@@ -565,7 +612,6 @@ export async function getWrappedGenreStats(
     gte(sessions.startTime, start),
     lte(sessions.startTime, end),
     isNotNull(sessions.itemId),
-    isNotNull(items.genres),
   ];
 
   if (userExclusion) {
@@ -578,14 +624,17 @@ export async function getWrappedGenreStats(
   // Get genre stats using unnest
   const genreStats = await db
     .select({
-      genre: sql<string>`unnest(${items.genres})`.as("genre"),
+      genre: sql<string>`unnest(${genresOrSeriesGenres})`.as("genre"),
       watchTimeSeconds: sum(sessions.playDuration),
       playCount: count(sessions.id),
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(and(...whereConditions))
-    .groupBy(sql`unnest(${items.genres})`)
+    .groupBy(sql`unnest(${genresOrSeriesGenres})`)
     .orderBy(desc(sum(sessions.playDuration)));
 
   // Calculate total for percentages
@@ -615,14 +664,18 @@ export async function getWrappedPeopleStats(
   limit = 10,
 ): Promise<WrappedPeopleStats> {
   "use cache";
+  cacheTag("user-analytics");
   getCacheLifeForYear(params.year);
   cacheTag(`wrapped-people-${params.serverId}-${params.userId}-${params.year}`);
 
-  const { serverId, userId, year } = params;
-  const { start, end } = getYearDateRange(year);
+  const { serverId, userId, year, viewerUserId } = params;
+  const timezone = await getServerTimezone(serverId);
+  const { start, end } = getYearDateRange(year, timezone);
 
-  const { userExclusion, itemLibraryExclusion } =
-    await getStatisticsExclusions(serverId);
+  const { userExclusion, itemLibraryExclusion } = await getStatisticsExclusions(
+    serverId,
+    viewerUserId,
+  );
 
   async function getTopPeopleByType(
     personType: "Actor" | "Director",
@@ -653,8 +706,20 @@ export async function getWrappedPeopleStats(
         itemCount: countDistinct(items.id),
       })
       .from(sessions)
-      .innerJoin(items, eq(sessions.itemId, items.id))
-      .innerJoin(itemPeople, eq(items.id, itemPeople.itemId))
+      .innerJoin(
+        items,
+        and(
+          eq(sessions.itemId, items.id),
+          eq(sessions.serverId, items.serverId),
+        ),
+      )
+      .innerJoin(
+        itemPeople,
+        and(
+          eq(items.id, itemPeople.itemId),
+          eq(items.serverId, itemPeople.serverId),
+        ),
+      )
       .innerJoin(
         people,
         and(
@@ -679,7 +744,7 @@ export async function getWrappedPeopleStats(
       });
     }
 
-    // Series stats (join on seriesId for cast)
+    // Series stats
     const seriesConditions: SQL[] = [
       eq(sessions.serverId, serverId),
       eq(sessions.userId, userId),
@@ -704,8 +769,20 @@ export async function getWrappedPeopleStats(
         itemCount: countDistinct(items.seriesId),
       })
       .from(sessions)
-      .innerJoin(items, eq(sessions.itemId, items.id))
-      .innerJoin(itemPeople, eq(items.seriesId, itemPeople.itemId))
+      .innerJoin(
+        items,
+        and(
+          eq(sessions.itemId, items.id),
+          eq(sessions.serverId, items.serverId),
+        ),
+      )
+      .innerJoin(
+        itemPeople,
+        and(
+          eq(itemPeople.itemId, creditedItemId),
+          eq(items.serverId, itemPeople.serverId),
+        ),
+      )
       .innerJoin(
         people,
         and(
@@ -755,16 +832,21 @@ export async function getWrappedActivityPatterns(
   params: WrappedParams,
 ): Promise<WrappedActivityPatterns> {
   "use cache";
+  cacheTag("user-analytics");
   getCacheLifeForYear(params.year);
   cacheTag(
     `wrapped-activity-${params.serverId}-${params.userId}-${params.year}`,
   );
 
-  const { serverId, userId, year } = params;
-  const { start, end } = getYearDateRange(year);
+  const { serverId, userId, year, viewerUserId } = params;
+  const timezone = await getServerTimezone(serverId);
+  const { start, end } = getYearDateRange(year, timezone);
+  const startedAt = atTimezone(sessions.startTime, timezone);
 
-  const { userExclusion, itemLibraryExclusion } =
-    await getStatisticsExclusions(serverId);
+  const { userExclusion, itemLibraryExclusion } = await getStatisticsExclusions(
+    serverId,
+    viewerUserId,
+  );
 
   const whereConditions: SQL[] = [
     eq(sessions.serverId, serverId),
@@ -780,15 +862,18 @@ export async function getWrappedActivityPatterns(
   // Calendar heatmap - daily activity
   const dailyStats = await db
     .select({
-      date: sql<string>`DATE(${sessions.startTime})`.as("date"),
+      date: sql<string>`DATE(${startedAt})`.as("date"),
       watchTimeSeconds: sum(sessions.playDuration),
       playCount: count(sessions.id),
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(and(...whereConditions))
-    .groupBy(sql`DATE(${sessions.startTime})`)
-    .orderBy(sql`DATE(${sessions.startTime})`);
+    .groupBy(sql`DATE(${startedAt})`)
+    .orderBy(sql`DATE(${startedAt})`);
 
   const calendarHeatmap: DayActivity[] = dailyStats.map((d) => ({
     date: d.date,
@@ -799,15 +884,18 @@ export async function getWrappedActivityPatterns(
   // Hourly patterns
   const hourlyStats = await db
     .select({
-      hour: sql<number>`EXTRACT(HOUR FROM ${sessions.startTime})`.as("hour"),
+      hour: sql<number>`EXTRACT(HOUR FROM ${startedAt})`.as("hour"),
       watchTimeSeconds: sum(sessions.playDuration),
       playCount: count(sessions.id),
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(and(...whereConditions))
-    .groupBy(sql`EXTRACT(HOUR FROM ${sessions.startTime})`)
-    .orderBy(sql`EXTRACT(HOUR FROM ${sessions.startTime})`);
+    .groupBy(sql`EXTRACT(HOUR FROM ${startedAt})`)
+    .orderBy(sql`EXTRACT(HOUR FROM ${startedAt})`);
 
   const hourlyPatterns: HourlyPattern[] = [];
   for (let h = 0; h < 24; h++) {
@@ -822,17 +910,18 @@ export async function getWrappedActivityPatterns(
   // Weekday patterns
   const weekdayStats = await db
     .select({
-      dayIndex: sql<number>`EXTRACT(DOW FROM ${sessions.startTime})`.as(
-        "dayIndex",
-      ),
+      dayIndex: sql<number>`EXTRACT(DOW FROM ${startedAt})`.as("dayIndex"),
       watchTimeSeconds: sum(sessions.playDuration),
       playCount: count(sessions.id),
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(and(...whereConditions))
-    .groupBy(sql`EXTRACT(DOW FROM ${sessions.startTime})`)
-    .orderBy(sql`EXTRACT(DOW FROM ${sessions.startTime})`);
+    .groupBy(sql`EXTRACT(DOW FROM ${startedAt})`)
+    .orderBy(sql`EXTRACT(DOW FROM ${startedAt})`);
 
   const weekdayPatterns: WeekdayPattern[] = WEEKDAY_NAMES.map((day, index) => {
     // Convert from Monday-first index to PostgreSQL DOW (0=Sunday, 1=Monday, etc.)
@@ -849,15 +938,18 @@ export async function getWrappedActivityPatterns(
   // Monthly totals
   const monthlyStats = await db
     .select({
-      month: sql<number>`EXTRACT(MONTH FROM ${sessions.startTime})`.as("month"),
+      month: sql<number>`EXTRACT(MONTH FROM ${startedAt})`.as("month"),
       watchTimeSeconds: sum(sessions.playDuration),
       playCount: count(sessions.id),
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(and(...whereConditions))
-    .groupBy(sql`EXTRACT(MONTH FROM ${sessions.startTime})`)
-    .orderBy(sql`EXTRACT(MONTH FROM ${sessions.startTime})`);
+    .groupBy(sql`EXTRACT(MONTH FROM ${startedAt})`)
+    .orderBy(sql`EXTRACT(MONTH FROM ${startedAt})`);
 
   const monthlyTotals: MonthlyTotal[] = MONTH_NAMES.map((monthName, index) => {
     const month = index + 1;
@@ -926,16 +1018,20 @@ export async function getWrappedTypeBreakdown(
   params: WrappedParams,
 ): Promise<TypeBreakdown> {
   "use cache";
+  cacheTag("user-analytics");
   getCacheLifeForYear(params.year);
   cacheTag(
     `wrapped-type-breakdown-${params.serverId}-${params.userId}-${params.year}`,
   );
 
-  const { serverId, userId, year } = params;
-  const { start, end } = getYearDateRange(year);
+  const { serverId, userId, year, viewerUserId } = params;
+  const timezone = await getServerTimezone(serverId);
+  const { start, end } = getYearDateRange(year, timezone);
 
-  const { userExclusion, itemLibraryExclusion } =
-    await getStatisticsExclusions(serverId);
+  const { userExclusion, itemLibraryExclusion } = await getStatisticsExclusions(
+    serverId,
+    viewerUserId,
+  );
 
   const whereConditions: SQL[] = [
     eq(sessions.serverId, serverId),
@@ -955,7 +1051,10 @@ export async function getWrappedTypeBreakdown(
       playCount: count(sessions.id),
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(and(...whereConditions))
     .groupBy(items.type);
 
@@ -989,6 +1088,7 @@ export async function getWrappedRewatchStats(
   params: WrappedParams,
 ): Promise<RewatchStats> {
   "use cache";
+  cacheTag("user-analytics");
   getCacheLifeForYear(params.year);
   cacheTag(
     `wrapped-rewatch-${params.serverId}-${params.userId}-${params.year}`,
@@ -1004,22 +1104,125 @@ export async function getWrappedRewatchStats(
   const first=ranked[0];
   const topRewatchedItems=ranked.slice(0,5).map(({watch,count,seconds})=>({itemId:watch.itemId??"",itemName:watch.episodeTitle,itemType:watch.title.kind==="movie"?"Movie":"Episode",playCount:count+1,totalWatchTimeSeconds:seconds,primaryImageTag:null,seriesName:watch.title.kind==="movie"?null:watch.title.name,productionYear:watch.title.year??null}));
   return {totalRewatches:repeated.length,rewatchPercentage:completed.length?Math.round(repeated.length/completed.length*100):0,topRewatchedItems,mostRewatchedItem:first?{itemId:first.watch.itemId??"",itemName:first.watch.episodeTitle,itemType:first.watch.title.kind==="movie"?"Movie":"Episode",rewatchCount:first.count,primaryImageTag:null,seriesName:first.watch.title.kind==="movie"?null:first.watch.title.name,productionYear:first.watch.title.year??null}:null};
+  const { serverId, userId, year, viewerUserId } = params;
+  const timezone = await getServerTimezone(serverId);
+  const { start, end } = getYearDateRange(year, timezone);
+
+  const { userExclusion, itemLibraryExclusion } = await getStatisticsExclusions(
+    serverId,
+    viewerUserId,
+  );
+
+  const whereConditions: SQL[] = [
+    eq(sessions.serverId, serverId),
+    eq(sessions.userId, userId),
+    gte(sessions.startTime, start),
+    lte(sessions.startTime, end),
+    isNotNull(sessions.itemId),
+  ];
+
+  if (userExclusion) whereConditions.push(userExclusion);
+  if (itemLibraryExclusion) whereConditions.push(itemLibraryExclusion);
+
+  const watchedItems = await db
+    .select({
+      itemId: sessions.itemId,
+      itemName: items.name,
+      itemType: items.type,
+      primaryImageTag: items.primaryImageTag,
+      seriesName: items.seriesName,
+      productionYear: items.productionYear,
+      runtimeTicks: items.runtimeTicks,
+      finishedPlays: sql<number>`COUNT(*) FILTER (WHERE ${sessions.completed} OR ${sessions.playDuration} >= 0.9 * NULLIF(${items.runtimeTicks}, 0) / 10000000)`,
+      totalWatchTimeSeconds: sum(sessions.playDuration),
+    })
+    .from(sessions)
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
+    .where(and(...whereConditions))
+    .groupBy(
+      sessions.itemId,
+      items.name,
+      items.type,
+      items.primaryImageTag,
+      items.seriesName,
+      items.productionYear,
+      items.runtimeTicks,
+    );
+
+  const watches = watchedItems.map((item) => ({
+    ...item,
+    watchCount: countWatches({
+      finishedPlays: Number(item.finishedPlays),
+      watchTimeSeconds: Number(item.totalWatchTimeSeconds ?? 0),
+      runtimeSeconds: Number(item.runtimeTicks ?? 0) / 10_000_000,
+    }),
+  }));
+  const rewatchedItems = watches
+    .filter((item) => item.watchCount > 1)
+    .sort((a, b) => b.watchCount - a.watchCount);
+
+  const topRewatchedItems = rewatchedItems.slice(0, 5).map((item) => ({
+    itemId: item.itemId ?? "",
+    itemName: item.itemName,
+    itemType: item.itemType,
+    playCount: item.watchCount,
+    totalWatchTimeSeconds: Number(item.totalWatchTimeSeconds ?? 0),
+    primaryImageTag: item.primaryImageTag,
+    seriesName: item.seriesName,
+    productionYear: item.productionYear,
+  }));
+
+  // Calculate rewatch stats
+  const totalRewatches = rewatchedItems.reduce(
+    (sum, item) => sum + (item.watchCount - 1),
+    0,
+  );
+
+  const totalWatches = watches.reduce((sum, item) => sum + item.watchCount, 0);
+  const rewatchPercentage =
+    totalWatches > 0 ? Math.round((totalRewatches / totalWatches) * 100) : 0;
+
+  const mostRewatched = rewatchedItems[0];
+
+  return {
+    mostRewatchedItem: mostRewatched
+      ? {
+          itemId: mostRewatched.itemId ?? "",
+          itemName: mostRewatched.itemName,
+          itemType: mostRewatched.itemType,
+          rewatchCount: mostRewatched.watchCount - 1,
+          primaryImageTag: mostRewatched.primaryImageTag,
+          seriesName: mostRewatched.seriesName,
+          productionYear: mostRewatched.productionYear,
+        }
+      : null,
+    totalRewatches,
+    rewatchPercentage,
+    topRewatchedItems,
+  };
 }
 
 export async function getWrappedGenrePercentiles(
   params: WrappedParams,
 ): Promise<GenrePercentile[]> {
   "use cache";
+  cacheTag("user-analytics");
   getCacheLifeForYear(params.year);
   cacheTag(
     `wrapped-percentiles-${params.serverId}-${params.userId}-${params.year}`,
   );
 
-  const { serverId, userId, year } = params;
-  const { start, end } = getYearDateRange(year);
+  const { serverId, userId, year, viewerUserId } = params;
+  const timezone = await getServerTimezone(serverId);
+  const { start, end } = getYearDateRange(year, timezone);
 
-  const { userExclusion, itemLibraryExclusion } =
-    await getStatisticsExclusions(serverId);
+  const { userExclusion, itemLibraryExclusion } = await getStatisticsExclusions(
+    serverId,
+    viewerUserId,
+  );
 
   // Get user's genre stats
   const userWhereConditions: SQL[] = [
@@ -1028,20 +1231,22 @@ export async function getWrappedGenrePercentiles(
     gte(sessions.startTime, start),
     lte(sessions.startTime, end),
     isNotNull(sessions.itemId),
-    isNotNull(items.genres),
   ];
 
   if (itemLibraryExclusion) userWhereConditions.push(itemLibraryExclusion);
 
   const userGenreStats = await db
     .select({
-      genre: sql<string>`unnest(${items.genres})`.as("genre"),
+      genre: sql<string>`unnest(${genresOrSeriesGenres})`.as("genre"),
       watchTimeSeconds: sum(sessions.playDuration),
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(and(...userWhereConditions))
-    .groupBy(sql`unnest(${items.genres})`)
+    .groupBy(sql`unnest(${genresOrSeriesGenres})`)
     .orderBy(desc(sum(sessions.playDuration)));
 
   if (userGenreStats.length === 0) {
@@ -1054,7 +1259,6 @@ export async function getWrappedGenrePercentiles(
     gte(sessions.startTime, start),
     lte(sessions.startTime, end),
     isNotNull(sessions.itemId),
-    isNotNull(items.genres),
     isNotNull(sessions.userId),
   ];
 
@@ -1065,13 +1269,16 @@ export async function getWrappedGenrePercentiles(
   const allUsersGenreStats = await db
     .select({
       odUserId: sessions.userId,
-      genre: sql<string>`unnest(${items.genres})`.as("genre"),
+      genre: sql<string>`unnest(${genresOrSeriesGenres})`.as("genre"),
       watchTimeSeconds: sum(sessions.playDuration),
     })
     .from(sessions)
-    .innerJoin(items, eq(sessions.itemId, items.id))
+    .innerJoin(
+      items,
+      and(eq(sessions.itemId, items.id), eq(sessions.serverId, items.serverId)),
+    )
     .where(and(...serverWhereConditions))
-    .groupBy(sessions.userId, sql`unnest(${items.genres})`);
+    .groupBy(sessions.userId, sql`unnest(${genresOrSeriesGenres})`);
 
   // Calculate percentiles
   const userTopGenre = userGenreStats[0]?.genre;
@@ -1117,10 +1324,15 @@ export async function getAvailableWrappedYears(
   userId: string,
 ): Promise<number[]> {
   "use cache";
+  cacheTag("user-analytics");
   cacheLife("hours");
   cacheTag(`wrapped-years-${serverId}-${userId}`);
 
   const { userExclusion } = await getStatisticsExclusions(serverId);
+  const startedAt = atTimezone(
+    sessions.startTime,
+    await getServerTimezone(serverId),
+  );
 
   const whereConditions: SQL[] = [
     eq(sessions.serverId, serverId),
@@ -1132,11 +1344,11 @@ export async function getAvailableWrappedYears(
 
   const years = await db
     .selectDistinct({
-      year: sql<number>`EXTRACT(YEAR FROM ${sessions.startTime})`.as("year"),
+      year: sql<number>`EXTRACT(YEAR FROM ${startedAt})`.as("year"),
     })
     .from(sessions)
     .where(and(...whereConditions))
-    .orderBy(desc(sql`EXTRACT(YEAR FROM ${sessions.startTime})`));
+    .orderBy(desc(sql`EXTRACT(YEAR FROM ${startedAt})`));
 
   return years.map((y) => Number(y.year)).filter((y) => !Number.isNaN(y));
 }
@@ -1145,6 +1357,7 @@ export async function getWrappedData(
   params: WrappedParams,
 ): Promise<WrappedData> {
   "use cache";
+  cacheTag("user-analytics");
   getCacheLifeForYear(params.year);
   cacheTag(`wrapped-data-${params.serverId}-${params.userId}-${params.year}`);
 

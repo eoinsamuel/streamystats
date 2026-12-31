@@ -1,6 +1,6 @@
 "use client";
 
-import { format, formatDistanceToNow } from "date-fns";
+import { formatDistanceToNow } from "date-fns";
 import {
   CheckCircle2,
   ChevronLeft,
@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
+import { FormattedDate } from "@/components/FormattedDate";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -407,8 +408,9 @@ export function AnomalyList({
           <DialogHeader>
             <DialogTitle>Resolve All Anomalies</DialogTitle>
             <DialogDescription>
-              Choose whether to resolve all anomalies on this page or all
-              anomalies on the server.
+              {hasFilters
+                ? "Choose whether to resolve the anomalies on this page or every anomaly matching the current filters."
+                : "Choose whether to resolve all anomalies on this page or all anomalies on the server."}
             </DialogDescription>
           </DialogHeader>
           <div className="py-4 space-y-2">
@@ -416,8 +418,17 @@ export function AnomalyList({
               <strong>This page:</strong> {unresolvedCount} unresolved anomalies
             </p>
             <p className="text-sm text-muted-foreground">
-              <strong>All on server:</strong> All unresolved anomalies will be
-              marked as resolved
+              {hasFilters ? (
+                <>
+                  <strong>All matching:</strong> All unresolved anomalies
+                  matching the current filters will be marked as resolved
+                </>
+              ) : (
+                <>
+                  <strong>All on server:</strong> All unresolved anomalies will
+                  be marked as resolved
+                </>
+              )}
             </p>
           </div>
           <DialogFooter className="flex-col sm:flex-row gap-2">
@@ -435,7 +446,11 @@ export function AnomalyList({
               {isLoading ? "Resolving..." : "Resolve on this page"}
             </Button>
             <Button onClick={handleResolveAllServer} disabled={isLoading}>
-              {isLoading ? "Resolving..." : "Resolve ALL on server"}
+              {isLoading
+                ? "Resolving..."
+                : hasFilters
+                  ? "Resolve ALL matching"
+                  : "Resolve ALL on server"}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -499,7 +514,10 @@ export function AnomalyList({
                   </p>
                   <p className="text-sm flex items-center gap-1">
                     <Clock className="h-3 w-3" />
-                    {format(new Date(selectedAnomaly.createdAt), "PPpp")}
+                    <FormattedDate
+                      date={selectedAnomaly.createdAt}
+                      format="d MMM yyyy, HH:mm:ss"
+                    />
                   </p>
                 </div>
               </div>
@@ -533,13 +551,13 @@ export function AnomalyList({
                           .activityTime && (
                           <p className="text-xs text-muted-foreground ml-5 flex items-center gap-1 mt-1">
                             <Clock className="h-3 w-3" />
-                            {format(
-                              new Date(
+                            <FormattedDate
+                              date={
                                 selectedAnomaly.details.previousLocation
-                                  .activityTime,
-                              ),
-                              "PPpp",
-                            )}
+                                  .activityTime
+                              }
+                              format="d MMM yyyy, HH:mm:ss"
+                            />
                           </p>
                         )}
                         {selectedAnomaly.details.previousLocation
@@ -579,13 +597,13 @@ export function AnomalyList({
                           .activityTime && (
                           <p className="text-xs text-muted-foreground ml-5 flex items-center gap-1 mt-1">
                             <Clock className="h-3 w-3" />
-                            {format(
-                              new Date(
+                            <FormattedDate
+                              date={
                                 selectedAnomaly.details.currentLocation
-                                  .activityTime,
-                              ),
-                              "PPpp",
-                            )}
+                                  .activityTime
+                              }
+                              format="d MMM yyyy, HH:mm:ss"
+                            />
                           </p>
                         )}
                         {selectedAnomaly.details.currentLocation.activityId && (
@@ -714,7 +732,10 @@ export function AnomalyList({
                     </p>
                     {selectedAnomaly.resolvedAt && (
                       <p className="text-xs text-muted-foreground">
-                        {format(new Date(selectedAnomaly.resolvedAt), "PPpp")}
+                        <FormattedDate
+                          date={selectedAnomaly.resolvedAt}
+                          format="d MMM yyyy, HH:mm:ss"
+                        />
                         {selectedAnomaly.resolvedBy &&
                           ` by ${selectedAnomaly.resolvedBy}`}
                       </p>

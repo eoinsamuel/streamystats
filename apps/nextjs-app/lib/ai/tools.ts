@@ -1,13 +1,6 @@
 import "server-only";
 
-import {
-  db,
-  items,
-  libraries,
-  servers,
-  sessions,
-  users,
-} from "@streamystats/database";
+import { db, items, servers, sessions, users } from "@streamystats/database";
 import type { Item } from "@streamystats/database/schema";
 import { tool } from "ai";
 import {
@@ -18,18 +11,27 @@ import {
   ilike,
   inArray,
   isNotNull,
+  isNull,
   sql,
 } from "drizzle-orm";
 import { z } from "zod";
+import { isUnsupportedDimensionsParamError } from "@/lib/ai/embedding-errors";
 import { getItemEmbeddingComparison } from "@/lib/db/embedding-comparison";
+import { getStatisticsExclusions } from "@/lib/db/exclusions";
 import { getHistoryByFilters } from "@/lib/db/history";
 import {
   findItemsByCharacter,
   findItemsByPerson,
 } from "@/lib/db/item-people-search";
+import { getLibraries } from "@/lib/db/libraries";
+import {
+  getSimilarSeries,
+  type SeriesRecommendationItem,
+} from "@/lib/db/similar-series-statistics";
 import {
   getSimilarItemsForItem,
   getSimilarStatistics,
+  type RecommendationItem,
 } from "@/lib/db/similar-statistics";
 import { getMostWatchedItems } from "@/lib/db/statistics";
 import {
@@ -205,20 +207,36 @@ async function embedTextForServer({
       headers.Authorization = `Bearer ${apiKey}`;
     }
 
-    const body: Record<string, unknown> = { model, input: text };
-    if (typeof dimensions === "number" && dimensions > 0) {
-      body.dimensions = dimensions;
-    }
+    const sendDimensions = typeof dimensions === "number" && dimensions > 0;
+    const body = {
+      model,
+      input: text,
+      ...(sendDimensions ? { dimensions } : {}),
+    };
 
     const normalized = normalizeBaseUrl(baseUrl);
     const embeddingsUrl = normalized.endsWith("/v1")
       ? `${normalized}/embeddings`
       : `${normalized}/v1/embeddings`;
-    const res = await fetch(embeddingsUrl, {
+    let res = await fetch(embeddingsUrl, {
       method: "POST",
       headers,
       body: JSON.stringify(body),
     });
+
+    // Some OpenAI-compatible providers (Mistral, for one) reject the optional
+    // `dimensions` field outright, so retry once without it, as the job server does.
+    if (
+      !res.ok &&
+      sendDimensions &&
+      isUnsupportedDimensionsParamError(await res.text())
+    ) {
+      res = await fetch(embeddingsUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ model, input: text }),
+      });
+    }
 
     if (!res.ok) {
       return {
@@ -285,13 +303,27 @@ function getHolidayHintScore(item: Item): number {
   return keywordHits + genreHits * 2;
 }
 
-const limitSchema = z.object({
+const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD");
+
+const mostWatchedSchema = z.object({
   limit: z
     .number()
     .optional()
     .default(10)
     .describe("Number of items to return"),
+  startDate: isoDate
+    .optional()
+    .describe(
+      "Only count plays from this date (YYYY-MM-DD). Leave out for all time.",
+    ),
+  endDate: isoDate
+    .optional()
+    .describe(
+      "Only count plays up to and including this date (YYYY-MM-DD). Leave out for all time.",
+    ),
 });
+
+const MAX_HISTORY_ITEMS = 100;
 
 const limitTypeSchema = z.object({
   limit: z
@@ -311,13 +343,59 @@ export function createChatTools(
   userId: string,
   isAdmin: boolean = false,
 ) {
+  // The model picks the tool arguments, so whose libraries count is set here
+  const viewerUserId = isAdmin ? undefined : userId;
+
+  /** Items the tools may name: still in Jellyfin, in a library the user can open. */
+  async function getVisibleItemConditions() {
+    const { itemLibraryExclusion } = await getStatisticsExclusions(
+      serverId,
+      viewerUserId,
+    );
+    return [
+      eq(items.serverId, serverId),
+      isNull(items.deletedAt),
+      itemLibraryExclusion,
+    ];
+  }
+
+  /** Movies and series in turns, best first, so neither crowds out the other. */
+  async function getRecommendations({
+    forUserId,
+    limit,
+    type = "all",
+  }: {
+    forUserId: string;
+    limit: number;
+    type?: "Movie" | "Series" | "all";
+  }): Promise<(RecommendationItem | SeriesRecommendationItem)[]> {
+    const options = { serverId, userId: forUserId, limit, viewerUserId };
+    const [movies, series] = await Promise.all([
+      type === "Series" ? [] : getSimilarStatistics(options),
+      type === "Movie" ? [] : getSimilarSeries(options),
+    ]);
+    return Array.from({ length: Math.max(movies.length, series.length) })
+      .flatMap((_, index) => [movies[index], series[index]])
+      .filter((recommendation) => recommendation !== undefined);
+  }
+
   return {
     getUserMostWatchedMovies: tool({
       description:
-        "Get the user's most watched movies ordered by total watch time",
-      inputSchema: limitSchema,
-      execute: async ({ limit }: z.infer<typeof limitSchema>) => {
-        const result = await getMostWatchedItems({ serverId, userId });
+        "Get the user's most watched movies ranked by total watch time, all time or within a date range. Use this, not getHistoryByFilters, for questions like 'my most watched movies this year' or 'top movies last month'.",
+      inputSchema: mostWatchedSchema,
+      execute: async ({
+        limit,
+        startDate,
+        endDate,
+      }: z.infer<typeof mostWatchedSchema>) => {
+        const result = await getMostWatchedItems({
+          serverId,
+          userId,
+          viewerUserId,
+          startDate,
+          endDate,
+        });
         const movies = result.Movie.slice(0, limit);
         return {
           movies: movies.map((m) =>
@@ -329,17 +407,29 @@ export function createChatTools(
           message:
             movies.length > 0
               ? `Found ${movies.length} most watched movies`
-              : "No movies watched yet",
+              : startDate || endDate
+                ? "No movies watched in that period"
+                : "No movies watched yet",
         };
       },
     }),
 
     getUserMostWatchedSeries: tool({
       description:
-        "Get the user's most watched TV series ordered by total watch time",
-      inputSchema: limitSchema,
-      execute: async ({ limit }: z.infer<typeof limitSchema>) => {
-        const result = await getMostWatchedItems({ serverId, userId });
+        "Get the user's most watched TV series ranked by total watch time, all time or within a date range. Use this, not getHistoryByFilters, for questions like 'my most watched series this year' or 'top series last month'.",
+      inputSchema: mostWatchedSchema,
+      execute: async ({
+        limit,
+        startDate,
+        endDate,
+      }: z.infer<typeof mostWatchedSchema>) => {
+        const result = await getMostWatchedItems({
+          serverId,
+          userId,
+          viewerUserId,
+          startDate,
+          endDate,
+        });
         const series = result.Series.slice(0, limit);
         return {
           series: series.map((s) =>
@@ -351,7 +441,9 @@ export function createChatTools(
           message:
             series.length > 0
               ? `Found ${series.length} most watched series`
-              : "No series watched yet",
+              : startDate || endDate
+                ? "No series watched in that period"
+                : "No series watched yet",
         };
       },
     }),
@@ -361,18 +453,13 @@ export function createChatTools(
         "Get personalized movie and series recommendations based on user's watch history using AI embeddings. Each recommendation includes a 'reason' field (e.g. 'Because you watched X and Y') and a 'basedOn' array with the watched items that led to this recommendation. Always use this data when presenting recommendations to explain what they're based on.",
       inputSchema: limitTypeSchema,
       execute: async ({ limit, type }: z.infer<typeof limitTypeSchema>) => {
-        const recommendations = await getSimilarStatistics({
-          serverId,
-          userId,
-          limit: limit * 2,
+        const recommendations = await getRecommendations({
+          forUserId: userId,
+          limit,
+          type,
         });
 
-        const filtered =
-          type === "all"
-            ? recommendations
-            : recommendations.filter((r) => r.item.type === type);
-
-        const enrichedRecs = filtered.slice(0, limit).map((r) => {
+        const enrichedRecs = recommendations.slice(0, limit).map((r) => {
           const recGenres = new Set(r.item.genres || []);
           const basedOnItems = r.basedOn.slice(0, 3);
 
@@ -445,7 +532,7 @@ export function createChatTools(
         type: "Movie" | "Series" | "all";
       }) => {
         const conditions = [
-          eq(items.serverId, serverId),
+          ...(await getVisibleItemConditions()),
           isNotNull(items.dateCreated),
         ];
         if (type !== "all") {
@@ -494,7 +581,7 @@ export function createChatTools(
         limit: number;
       }) => {
         const conditions = [
-          eq(items.serverId, serverId),
+          ...(await getVisibleItemConditions()),
           ilike(items.name, `%${query}%`),
         ];
         if (type !== "all") {
@@ -559,6 +646,7 @@ export function createChatTools(
           creditType,
           type,
           limit,
+          viewerUserId,
         });
 
         return {
@@ -604,6 +692,7 @@ export function createChatTools(
           characterName,
           type,
           limit,
+          viewerUserId,
         });
 
         return {
@@ -669,6 +758,7 @@ export function createChatTools(
           endDate,
           userId: effectiveUserId,
           itemType: itemType || "all",
+          viewerUserId,
         });
 
         return {
@@ -691,7 +781,7 @@ export function createChatTools(
 
     getHistoryByFilters: tool({
       description:
-        "Get playback history with filters for user, item type, and time interval. Use this to see what specific items were watched during a time period. Can be combined with getUserWatchStatistics to get detailed viewing information.",
+        "Get individual playback sessions with filters for user, item type, and time interval. Use this to see what specific items were watched during a time period, not to rank items: for most watched movies or series use getUserMostWatchedMovies or getUserMostWatchedSeries with a date range. Returns at most 100 sessions.",
       inputSchema: z.object({
         userId: z
           .string()
@@ -717,7 +807,7 @@ export function createChatTools(
           .optional()
           .default(50)
           .describe(
-            "Maximum number of history items to return. Defaults to 50.",
+            "Maximum number of history items to return. Defaults to 50, at most 100.",
           ),
       }),
       execute: async ({
@@ -734,7 +824,8 @@ export function createChatTools(
           itemType: itemType || "all",
           startDate,
           endDate,
-          limit: limit || 50,
+          limit: Math.min(limit || 50, MAX_HISTORY_ITEMS),
+          viewerUserId,
         });
 
         return {
@@ -849,12 +940,8 @@ export function createChatTools(
         }
 
         const [currentUserRecs, otherUserRecs] = await Promise.all([
-          getSimilarStatistics({ serverId, userId, limit: 50 }),
-          getSimilarStatistics({
-            serverId,
-            userId: otherUser.id,
-            limit: 50,
-          }),
+          getRecommendations({ forUserId: userId, limit: 50 }),
+          getRecommendations({ forUserId: otherUser.id, limit: 50 }),
         ]);
 
         const currentUserRecIds = new Set(
@@ -865,6 +952,7 @@ export function createChatTools(
           .slice(0, limit);
 
         if (sharedRecs.length < limit) {
+          const visibleItems = await getVisibleItemConditions();
           const currentUserWatched = await db
             .select({ itemId: sessions.itemId })
             .from(sessions)
@@ -896,7 +984,12 @@ export function createChatTools(
             const sharedGenres = await db
               .select({ genres: items.genres })
               .from(items)
-              .where(inArray(items.id, bothWatched.slice(0, 20)));
+              .where(
+                and(
+                  inArray(items.id, bothWatched.slice(0, 20)),
+                  ...visibleItems,
+                ),
+              );
 
             const genreCounts = new Map<string, number>();
             for (const item of sharedGenres) {
@@ -923,7 +1016,7 @@ export function createChatTools(
                 .from(items)
                 .where(
                   and(
-                    eq(items.serverId, serverId),
+                    ...visibleItems,
                     inArray(items.type, ["Movie", "Series"]),
                     sql`${items.genres} && ARRAY[${sql.join(
                       topGenres.map((g) => sql`${g}`),
@@ -976,10 +1069,7 @@ export function createChatTools(
       description: "Get list of media libraries on the server",
       inputSchema: z.object({}),
       execute: async () => {
-        const libs = await db
-          .select()
-          .from(libraries)
-          .where(eq(libraries.serverId, serverId));
+        const libs = await getLibraries({ serverId, userId: viewerUserId });
 
         return {
           libraries: libs.map((l) => ({
@@ -1017,7 +1107,7 @@ export function createChatTools(
           .from(items)
           .where(
             and(
-              eq(items.serverId, serverId),
+              ...(await getVisibleItemConditions()),
               ilike(items.name, `%${itemName}%`),
               inArray(items.type, ["Movie", "Series"]),
             ),
@@ -1037,6 +1127,7 @@ export function createChatTools(
           serverId,
           sourceItem.id,
           limit,
+          viewerUserId,
         );
 
         const enrichedSimilar = similarItems.map((r) => {
@@ -1097,7 +1188,7 @@ export function createChatTools(
         limit: number;
       }) => {
         const conditions = [
-          eq(items.serverId, serverId),
+          ...(await getVisibleItemConditions()),
           sql`${genre} = ANY(${items.genres})`,
         ];
         if (type !== "all") {
@@ -1147,7 +1238,7 @@ export function createChatTools(
         minRating: number;
       }) => {
         const conditions = [
-          eq(items.serverId, serverId),
+          ...(await getVisibleItemConditions()),
           isNotNull(items.communityRating),
           sql`${items.communityRating} >= ${minRating}`,
         ];
@@ -1207,7 +1298,7 @@ export function createChatTools(
             lowered.includes("xmas") ||
             lowered.includes("holiday");
 
-          const conditions = [eq(items.serverId, serverId)];
+          const conditions = await getVisibleItemConditions();
           if (type !== "all") {
             conditions.push(eq(items.type, type));
           } else {
@@ -1254,7 +1345,7 @@ export function createChatTools(
         const similarity = sql<number>`1 - (${distance})`;
 
         const conditions = [
-          eq(items.serverId, serverId),
+          ...(await getVisibleItemConditions()),
           isNotNull(items.embedding),
           dimensionFilter,
         ];

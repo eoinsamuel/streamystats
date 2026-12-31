@@ -1,10 +1,11 @@
-import { eq, desc, inArray, sql } from "drizzle-orm";
+import { and, eq, desc, inArray, sql } from "drizzle-orm";
 import {
   db,
   activities,
   Server,
   NewActivity,
   users,
+  userMerges,
 } from "@streamystats/database";
 import { JellyfinClient, JellyfinActivity } from "../client";
 import {
@@ -13,6 +14,7 @@ import {
   createSyncResult,
 } from "../sync-metrics";
 import { sleep } from "../../utils/sleep";
+import { findActivityIndex } from "./activity-match";
 import { formatSyncLogLine } from "./sync-log";
 import { formatError } from "../../utils/format-error";
 
@@ -281,8 +283,9 @@ export async function syncRecentActivities(
 
         // In intelligent mode, check if we've found our last known activity
         if (intelligent && mostRecentDbActivityId) {
-          const foundIndex = jellyfinActivities.findIndex(
-            (activity) => activity.Id === mostRecentDbActivityId
+          const foundIndex = findActivityIndex(
+            jellyfinActivities,
+            mostRecentDbActivityId
           );
 
           if (foundIndex >= 0) {
@@ -502,13 +505,15 @@ async function processActivitiesPage(
   const errors: string[] = [];
 
   try {
-    const allIds = jellyfinActivities.map((a) => a.Id);
+    const allIds = jellyfinActivities.map((a) => String(a.Id));
 
     // 1. Bulk check which activities already exist
     const existingRows = await db
       .select({ id: activities.id })
       .from(activities)
-      .where(inArray(activities.id, allIds));
+      .where(
+        and(eq(activities.serverId, serverId), inArray(activities.id, allIds))
+      );
     const existingIds = new Set(existingRows.map((r) => r.id));
 
     // 2. Bulk validate user IDs (filter out nulls and system user)
@@ -524,6 +529,8 @@ async function processActivitiesPage(
     ];
 
     const validUserIds = new Set<string>();
+    const mergedUsers = await db.select({ id: userMerges.sourceUserId }).from(userMerges).where(eq(userMerges.serverId, serverId));
+    for (const merged of mergedUsers) validUserIds.add(merged.id);
     if (uniqueUserIds.length > 0) {
       const validRows = await db
         .select({ id: users.id })
@@ -536,7 +543,7 @@ async function processActivitiesPage(
 
     // 3. Build all activity records and bulk upsert
     const activityValues: NewActivity[] = jellyfinActivities.map((a) => ({
-      id: a.Id,
+      id: String(a.Id),
       name: a.Name,
       shortOverview: a.ShortOverview || null,
       type: a.Type,
@@ -552,14 +559,13 @@ async function processActivitiesPage(
       .insert(activities)
       .values(activityValues)
       .onConflictDoUpdate({
-        target: activities.id,
+        target: [activities.serverId, activities.id],
         set: {
           name: sql`excluded.name`,
           shortOverview: sql`excluded.short_overview`,
           type: sql`excluded.type`,
           date: sql`excluded.date`,
           severity: sql`excluded.severity`,
-          serverId: sql`excluded.server_id`,
           userId: sql`excluded.user_id`,
           itemId: sql`excluded.item_id`,
         },

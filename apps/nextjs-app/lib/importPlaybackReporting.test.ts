@@ -1,86 +1,73 @@
 import { describe, expect, test } from "bun:test";
 import {
+  findLastPlay,
   isValidHex32,
   normalizePosition,
-  parseDotNetTimestamp,
   parseEpisodeInfo,
   parsePlayMethod,
+  parseTimestamp,
   parseTsvLine,
 } from "./playbackReportingParsers";
 
 // =============================================================================
-// parseDotNetTimestamp Tests
+// parseTimestamp Tests
 // =============================================================================
 
-describe("parseDotNetTimestamp", () => {
-  test("parses timestamp with 7 fractional digits", () => {
-    const result = parseDotNetTimestamp("2024-12-10 16:08:30.6262924");
-    expect(result).toBeDefined();
-    const date = new Date(result!);
-    expect(date.getFullYear()).toBe(2024);
-    expect(date.getMonth()).toBe(11); // 0-indexed
-    expect(date.getDate()).toBe(10);
-    expect(date.getHours()).toBe(16);
-    expect(date.getMinutes()).toBe(8);
-    expect(date.getSeconds()).toBe(30);
-    expect(date.getMilliseconds()).toBe(626);
+describe("parseTimestamp", () => {
+  const parse = (raw: string, timeZone = "Europe/Stockholm") => {
+    const ms = parseTimestamp({ raw, timeZone });
+    return ms === undefined ? undefined : new Date(ms).toISOString();
+  };
+
+  test("reads the time in the given zone, in summer and winter", () => {
+    expect(parse("2024-07-10 16:08:30")).toBe("2024-07-10T14:08:30.000Z");
+    expect(parse("2024-12-10 16:08:30")).toBe("2024-12-10T15:08:30.000Z");
+    expect(parse("2024-12-10 16:08:30", "Etc/UTC")).toBe(
+      "2024-12-10T16:08:30.000Z",
+    );
+    expect(parse("2024-12-31 22:00:00", "America/New_York")).toBe(
+      "2025-01-01T03:00:00.000Z",
+    );
   });
 
-  test("parses timestamp with 6 fractional digits", () => {
-    const result = parseDotNetTimestamp("2025-01-07 13:21:03.835454");
-    expect(result).toBeDefined();
-    const date = new Date(result!);
-    expect(date.getFullYear()).toBe(2025);
-    expect(date.getMonth()).toBe(0);
-    expect(date.getDate()).toBe(7);
-    expect(date.getMilliseconds()).toBe(835);
+  test("changes offset with daylight saving time", () => {
+    expect(parse("2024-03-31 01:59:59")).toBe("2024-03-31T00:59:59.000Z");
+    expect(parse("2024-03-31 03:00:00")).toBe("2024-03-31T01:00:00.000Z");
+    expect(parse("2024-10-27 01:59:59")).toBe("2024-10-26T23:59:59.000Z");
+    expect(parse("2024-10-27 03:00:00")).toBe("2024-10-27T02:00:00.000Z");
   });
 
-  test("parses timestamp without fractional part", () => {
-    const result = parseDotNetTimestamp("2024-12-10 16:08:30");
-    expect(result).toBeDefined();
-    const date = new Date(result!);
-    expect(date.getSeconds()).toBe(30);
-    expect(date.getMilliseconds()).toBe(0);
+  test("reads 0 to 7 decimals", () => {
+    expect(parse("2024-12-10 16:08:30.5", "Etc/UTC")).toEndWith("30.500Z");
+    expect(parse("2024-12-10 16:08:30.55", "Etc/UTC")).toEndWith("30.550Z");
+    expect(parse("2024-12-10 16:08:30.835454", "Etc/UTC")).toEndWith("30.835Z");
+    expect(parse("  2024-12-10 16:08:30.6262924 ", "Etc/UTC")).toEndWith(
+      "30.626Z",
+    );
   });
 
-  test("parses timestamp with 1 fractional digit", () => {
-    const result = parseDotNetTimestamp("2024-12-10 16:08:30.5");
-    expect(result).toBeDefined();
-    const date = new Date(result!);
-    expect(date.getMilliseconds()).toBe(500);
+  test("lets an offset in the timestamp win", () => {
+    expect(parse("2024-12-10T16:08:30Z")).toBe("2024-12-10T16:08:30.000Z");
+    expect(parse("2024-12-10T16:08:30-05:00")).toBe("2024-12-10T21:08:30.000Z");
+    expect(parse("2024-12-10T16:08:30")).toBe("2024-12-10T15:08:30.000Z");
   });
 
-  test("parses timestamp with 2 fractional digits", () => {
-    const result = parseDotNetTimestamp("2024-12-10 16:08:30.55");
-    expect(result).toBeDefined();
-    const date = new Date(result!);
-    expect(date.getMilliseconds()).toBe(550);
+  test("returns undefined for what is not a timestamp", () => {
+    for (const raw of ["", "yesterday", "1733843310", "2024-13-40 16:08:30"]) {
+      expect(parse(raw)).toBeUndefined();
+    }
   });
+});
 
-  test("handles leading/trailing whitespace", () => {
-    const result = parseDotNetTimestamp("  2024-12-10 16:08:30.626  ");
-    expect(result).toBeDefined();
-  });
-
-  test("returns undefined for invalid format - missing space", () => {
-    const result = parseDotNetTimestamp("2024-12-10T16:08:30");
-    expect(result).toBeUndefined();
-  });
-
-  test("returns undefined for invalid format - wrong date parts", () => {
-    const result = parseDotNetTimestamp("2024-12 16:08:30");
-    expect(result).toBeUndefined();
-  });
-
-  test("returns undefined for invalid format - wrong time parts", () => {
-    const result = parseDotNetTimestamp("2024-12-10 16:08");
-    expect(result).toBeUndefined();
-  });
-
-  test("returns undefined for empty string", () => {
-    const result = parseDotNetTimestamp("");
-    expect(result).toBeUndefined();
+describe("findLastPlay", () => {
+  test("takes the last whole line", () => {
+    const line = (name: string) =>
+      `2024-12-10 16:08:30\tuser\titem\tMovie\t${name}\tDirectPlay\tWeb\tLaptop\t100`;
+    expect(
+      findLastPlay(`cut off\t100\n${line("One")}\r\n${line("Two")}\r\n`)
+        ?.itemName,
+    ).toBe("Two");
+    expect(findLastPlay('[{"timestamp":"2024-12-10"}]')).toBeNull();
   });
 });
 
@@ -423,19 +410,19 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.timestampRaw).toBe("2024-12-10 16:08:30.6262924");
-    expect(result!.userId).toBe("b5d6d30e2ac747a4823255108059cc19");
-    expect(result!.itemId).toBe("b7af0e5e546e09a6923d832b857abe2b");
-    expect(result!.itemType).toBe("Movie");
-    expect(result!.itemName).toBe("The Best Christmas Pageant Ever");
-    expect(result!.playMethodRaw).toBe("Transcode (v:h264 a:eac3)");
-    expect(result!.client).toBe("Jellyfin Web");
-    expect(result!.deviceName).toBe("Edge Chromium");
-    expect(result!.positionSeconds).toBe(47);
-    expect(result!.positionKind).toBe("seconds");
-    expect(result!.play.mode).toBe("Transcode");
-    expect(result!.play.video).toBe("h264");
-    expect(result!.play.audio).toBe("eac3");
+    expect(result?.timestampRaw).toBe("2024-12-10 16:08:30.6262924");
+    expect(result?.userId).toBe("b5d6d30e2ac747a4823255108059cc19");
+    expect(result?.itemId).toBe("b7af0e5e546e09a6923d832b857abe2b");
+    expect(result?.itemType).toBe("Movie");
+    expect(result?.itemName).toBe("The Best Christmas Pageant Ever");
+    expect(result?.playMethodRaw).toBe("Transcode (v:h264 a:eac3)");
+    expect(result?.client).toBe("Jellyfin Web");
+    expect(result?.deviceName).toBe("Edge Chromium");
+    expect(result?.positionSeconds).toBe(47);
+    expect(result?.positionKind).toBe("seconds");
+    expect(result?.play.mode).toBe("Transcode");
+    expect(result?.play.video).toBe("h264");
+    expect(result?.play.audio).toBe("eac3");
   });
 
   test("parses DirectPlay episode", () => {
@@ -444,11 +431,11 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.itemType).toBe("Episode");
-    expect(result!.itemName).toBe("Person of Interest - s05e08 - Reassortment");
-    expect(result!.play.mode).toBe("DirectPlay");
-    expect(result!.deviceName).toBe("Robert's 2nd Fire TV");
-    expect(result!.positionSeconds).toBe(2590);
+    expect(result?.itemType).toBe("Episode");
+    expect(result?.itemName).toBe("Person of Interest - s05e08 - Reassortment");
+    expect(result?.play.mode).toBe("DirectPlay");
+    expect(result?.deviceName).toBe("Robert's 2nd Fire TV");
+    expect(result?.positionSeconds).toBe(2590);
   });
 
   test("handles INT32_MIN sentinel value", () => {
@@ -457,8 +444,8 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.positionSeconds).toBeUndefined();
-    expect(result!.positionKind).toBe("invalid");
+    expect(result?.positionSeconds).toBeUndefined();
+    expect(result?.positionKind).toBe("invalid");
   });
 
   test("handles zero position", () => {
@@ -467,8 +454,8 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.positionSeconds).toBe(0);
-    expect(result!.positionKind).toBe("seconds");
+    expect(result?.positionSeconds).toBe(0);
+    expect(result?.positionKind).toBe("seconds");
   });
 
   test("handles trailing spaces in item name", () => {
@@ -477,8 +464,8 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.itemName).toBe("Dear Santa");
-    expect(result!.itemNameRaw).toBe("Dear Santa ");
+    expect(result?.itemName).toBe("Dear Santa");
+    expect(result?.itemNameRaw).toBe("Dear Santa ");
   });
 
   test("handles Transcode with direct video", () => {
@@ -487,9 +474,9 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.play.mode).toBe("Transcode");
-    expect(result!.play.video).toBe("direct");
-    expect(result!.play.audio).toBe("aac");
+    expect(result?.play.mode).toBe("Transcode");
+    expect(result?.play.video).toBe("direct");
+    expect(result?.play.audio).toBe("aac");
   });
 
   test("returns null for empty line", () => {
@@ -508,24 +495,13 @@ describe("parseTsvLine", () => {
     expect(result).toBeNull();
   });
 
-  test("parses timestampMs correctly", () => {
-    const line =
-      "2024-12-10 16:08:30.6262924\tb5d6d30e2ac747a4823255108059cc19\tb7af0e5e546e09a6923d832b857abe2b\tMovie\tTest Movie\tDirectPlay\tClient\tDevice\t100";
-    const result = parseTsvLine(line);
-
-    expect(result).not.toBeNull();
-    expect(result!.timestampMs).toBeDefined();
-    const date = new Date(result!.timestampMs!);
-    expect(date.getFullYear()).toBe(2024);
-  });
-
   test("handles device name with parentheses", () => {
     const line =
       "2024-12-10 16:08:30.6262924\tuser123\titem456\tMovie\tTest\tDirectPlay\tRoku\tRoku Express (3930EU)\t100";
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.deviceName).toBe("Roku Express (3930EU)");
+    expect(result?.deviceName).toBe("Roku Express (3930EU)");
   });
 
   test("handles device name with apostrophe", () => {
@@ -534,7 +510,7 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.deviceName).toBe("Mary's FireTVStick");
+    expect(result?.deviceName).toBe("Mary's FireTVStick");
   });
 
   test("handles Jellyfin Mobile iOS client", () => {
@@ -543,8 +519,8 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.client).toBe("Jellyfin Mobile (iOS)");
-    expect(result!.deviceName).toBe("iPhone");
+    expect(result?.client).toBe("Jellyfin Mobile (iOS)");
+    expect(result?.deviceName).toBe("iPhone");
   });
 
   // New tests from December 2025 data batch
@@ -554,9 +530,9 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.client).toBe("Jellyfin Android");
-    expect(result!.deviceName).toBe("Rosanna's A16");
-    expect(result!.itemName).toBe("Emily in Paris - s05e02 - Got To Be Real");
+    expect(result?.client).toBe("Jellyfin Android");
+    expect(result?.deviceName).toBe("Rosanna's A16");
+    expect(result?.itemName).toBe("Emily in Paris - s05e02 - Got To Be Real");
   });
 
   test("handles Jellyfin Media Player client", () => {
@@ -565,9 +541,9 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.client).toBe("Jellyfin Media Player");
-    expect(result!.deviceName).toBe("LAPTOP-MRELSV2A");
-    expect(result!.itemName).toBe("Date Night");
+    expect(result?.client).toBe("Jellyfin Media Player");
+    expect(result?.deviceName).toBe("LAPTOP-MRELSV2A");
+    expect(result?.itemName).toBe("Date Night");
   });
 
   test("handles Jellyfin Android TV client", () => {
@@ -576,8 +552,8 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.client).toBe("Jellyfin Android TV");
-    expect(result!.deviceName).toBe("Mary's FireTVStick");
+    expect(result?.client).toBe("Jellyfin Android TV");
+    expect(result?.deviceName).toBe("Mary's FireTVStick");
   });
 
   test("handles Jellyfin Roku client", () => {
@@ -586,9 +562,9 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.client).toBe("Jellyfin Roku");
-    expect(result!.deviceName).toBe("Roku Express (3930EU)");
-    expect(result!.itemName).toBe("The Gruffalo");
+    expect(result?.client).toBe("Jellyfin Roku");
+    expect(result?.deviceName).toBe("Roku Express (3930EU)");
+    expect(result?.itemName).toBe("The Gruffalo");
   });
 
   test("handles Jellyfin iOS client", () => {
@@ -597,11 +573,11 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.client).toBe("Jellyfin iOS");
-    expect(result!.deviceName).toBe("Claire's iPhone");
-    expect(result!.play.mode).toBe("Transcode");
-    expect(result!.play.video).toBe("direct");
-    expect(result!.play.audio).toBe("direct");
+    expect(result?.client).toBe("Jellyfin iOS");
+    expect(result?.deviceName).toBe("Claire's iPhone");
+    expect(result?.play.mode).toBe("Transcode");
+    expect(result?.play.video).toBe("direct");
+    expect(result?.play.audio).toBe("direct");
   });
 
   test("handles Streaming Stick device with model number", () => {
@@ -610,7 +586,7 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.deviceName).toBe("Streaming Stick (3840X)");
+    expect(result?.deviceName).toBe("Streaming Stick (3840X)");
   });
 
   test("handles movie title with commas", () => {
@@ -619,8 +595,8 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.itemName).toBe("The Good, the Bad and the Ugly");
-    expect(result!.itemType).toBe("Movie");
+    expect(result?.itemName).toBe("The Good, the Bad and the Ugly");
+    expect(result?.itemType).toBe("Movie");
   });
 
   test("handles movie title with apostrophe", () => {
@@ -629,7 +605,7 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.itemName).toBe("The Gruffalo's Child");
+    expect(result?.itemName).toBe("The Gruffalo's Child");
   });
 
   test("handles movie title with colon (subtitle)", () => {
@@ -638,7 +614,7 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.itemName).toBe("Wake Up Dead Man: A Knives Out Mystery");
+    expect(result?.itemName).toBe("Wake Up Dead Man: A Knives Out Mystery");
   });
 
   test("handles large position value (long episode)", () => {
@@ -647,8 +623,8 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.positionSeconds).toBe(4527);
-    expect(result!.positionKind).toBe("seconds");
+    expect(result?.positionSeconds).toBe(4527);
+    expect(result?.positionKind).toBe("seconds");
   });
 
   test("handles season 00 special episode with multi-part title", () => {
@@ -657,11 +633,11 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.itemName).toBe(
+    expect(result?.itemName).toBe(
       "Only Fools and Horses - s00e11 - Miami Twice: The American Dream (1)",
     );
 
-    const episodeInfo = parseEpisodeInfo(result!.itemName);
+    const episodeInfo = parseEpisodeInfo(result?.itemName);
     expect(episodeInfo.seriesName).toBe("Only Fools and Horses");
     expect(episodeInfo.seasonNumber).toBe(0);
     expect(episodeInfo.episodeNumber).toBe(11);
@@ -673,9 +649,9 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.play.mode).toBe("Transcode");
-    expect(result!.play.video).toBe("h264");
-    expect(result!.play.audio).toBe("aac");
+    expect(result?.play.mode).toBe("Transcode");
+    expect(result?.play.video).toBe("h264");
+    expect(result?.play.audio).toBe("aac");
   });
 
   // July 2025 batch - new patterns
@@ -685,10 +661,10 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.play.mode).toBe("DirectStream");
-    expect(result!.client).toBe("Streamyfin");
-    expect(result!.deviceName).toBe("iPhone");
-    expect(result!.itemName).toBe(
+    expect(result?.play.mode).toBe("DirectStream");
+    expect(result?.client).toBe("Streamyfin");
+    expect(result?.deviceName).toBe("iPhone");
+    expect(result?.itemName).toBe(
       "The Lotus Eaters - s01e01 - A Cool Wind From the North",
     );
   });
@@ -699,9 +675,9 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.client).toBe("Jellyfin Mobile (iPadOS)");
-    expect(result!.deviceName).toBe("iPad (2)");
-    expect(result!.itemName).toBe("Clarkson's Farm - s02e04 - Badgering");
+    expect(result?.client).toBe("Jellyfin Mobile (iPadOS)");
+    expect(result?.deviceName).toBe("iPad (2)");
+    expect(result?.itemName).toBe("Clarkson's Farm - s02e04 - Badgering");
   });
 
   test("handles series name with ampersand and colon", () => {
@@ -710,11 +686,11 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.itemName).toBe(
+    expect(result?.itemName).toBe(
       "Mortimer & Whitehouse: Gone Fishing - s06e01 - Chub - River Irfon, Mid Wales",
     );
 
-    const episodeInfo = parseEpisodeInfo(result!.itemName);
+    const episodeInfo = parseEpisodeInfo(result?.itemName);
     expect(episodeInfo.seriesName).toBe("Mortimer & Whitehouse: Gone Fishing");
     expect(episodeInfo.seasonNumber).toBe(6);
     expect(episodeInfo.episodeNumber).toBe(1);
@@ -726,9 +702,9 @@ describe("parseTsvLine", () => {
     const result = parseTsvLine(line);
 
     expect(result).not.toBeNull();
-    expect(result!.itemName).toBe("Too Much - s01e01 - Nonsense & Sensibility");
+    expect(result?.itemName).toBe("Too Much - s01e01 - Nonsense & Sensibility");
 
-    const episodeInfo = parseEpisodeInfo(result!.itemName);
+    const episodeInfo = parseEpisodeInfo(result?.itemName);
     expect(episodeInfo.seriesName).toBe("Too Much");
     expect(episodeInfo.seasonNumber).toBe(1);
     expect(episodeInfo.episodeNumber).toBe(1);
@@ -812,7 +788,7 @@ describe("parseTsvLine integration", () => {
     for (const line of sampleLines) {
       const result = parseTsvLine(line);
       expect(result).not.toBeNull();
-      expect(isValidHex32(result!.userId)).toBe(true);
+      expect(isValidHex32(result?.userId)).toBe(true);
     }
   });
 
@@ -820,7 +796,7 @@ describe("parseTsvLine integration", () => {
     for (const line of sampleLines) {
       const result = parseTsvLine(line);
       expect(result).not.toBeNull();
-      expect(isValidHex32(result!.itemId)).toBe(true);
+      expect(isValidHex32(result?.itemId)).toBe(true);
     }
   });
 
@@ -829,7 +805,7 @@ describe("parseTsvLine integration", () => {
     const result = parseTsvLine(episodeLine);
     expect(result).not.toBeNull();
 
-    const episodeInfo = parseEpisodeInfo(result!.itemName);
+    const episodeInfo = parseEpisodeInfo(result?.itemName);
     expect(episodeInfo.seriesName).toBe("Person of Interest");
     expect(episodeInfo.seasonNumber).toBe(5);
     expect(episodeInfo.episodeNumber).toBe(8);
@@ -840,7 +816,7 @@ describe("parseTsvLine integration", () => {
     const result = parseTsvLine(movieLine);
     expect(result).not.toBeNull();
 
-    const episodeInfo = parseEpisodeInfo(result!.itemName);
+    const episodeInfo = parseEpisodeInfo(result?.itemName);
     expect(episodeInfo.seriesName).toBeNull();
     expect(episodeInfo.seasonNumber).toBeNull();
     expect(episodeInfo.episodeNumber).toBeNull();

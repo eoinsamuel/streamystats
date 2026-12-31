@@ -3,9 +3,19 @@
 import "server-only";
 
 import { db, items, sessions, type User } from "@streamystats/database";
-import { and, desc, eq, gte, inArray, isNotNull, lte, sum } from "drizzle-orm";
-import { cacheLife } from "next/cache";
-import { getExclusionSettings } from "./exclusions";
+import {
+  and,
+  desc,
+  eq,
+  gte,
+  inArray,
+  isNotNull,
+  lte,
+  type SQL,
+  sum,
+} from "drizzle-orm";
+import { cacheLife, cacheTag } from "next/cache";
+import { getStatisticsExclusions } from "./exclusions";
 import { getUsers } from "./users";
 
 // Helper for cosine similarity in memory
@@ -61,6 +71,7 @@ async function getUserTopItemsWithEmbeddings(
   endDate?: Date,
 ): Promise<UserTopItemsResult> {
   "use cache";
+  cacheTag("user-analytics");
   cacheLife("days");
 
   const whereConditions = [
@@ -83,13 +94,19 @@ async function getUserTopItemsWithEmbeddings(
     if (type === "Series") {
       const topSeries = await db
         .select({
-          id: sessions.seriesId,
+          id: items.seriesId,
           duration: sum(sessions.playDuration),
         })
         .from(sessions)
-        .innerJoin(items, eq(sessions.itemId, items.id))
-        .where(and(...whereConditions, isNotNull(sessions.seriesId)))
-        .groupBy(sessions.seriesId)
+        .innerJoin(
+          items,
+          and(
+            eq(sessions.itemId, items.id),
+            eq(sessions.serverId, items.serverId),
+          ),
+        )
+        .where(and(...whereConditions, isNotNull(items.seriesId)))
+        .groupBy(items.seriesId)
         .orderBy(desc(sum(sessions.playDuration)))
         .limit(50);
 
@@ -108,7 +125,13 @@ async function getUserTopItemsWithEmbeddings(
           genres: items.genres,
         })
         .from(items)
-        .where(and(inArray(items.id, seriesIds), isNotNull(items.embedding)));
+        .where(
+          and(
+            eq(items.serverId, serverId),
+            inArray(items.id, seriesIds),
+            isNotNull(items.embedding),
+          ),
+        );
 
       return seriesItems;
     }
@@ -119,7 +142,13 @@ async function getUserTopItemsWithEmbeddings(
         duration: sum(sessions.playDuration),
       })
       .from(sessions)
-      .innerJoin(items, eq(sessions.itemId, items.id))
+      .innerJoin(
+        items,
+        and(
+          eq(sessions.itemId, items.id),
+          eq(sessions.serverId, items.serverId),
+        ),
+      )
       .where(and(...whereConditions, eq(items.type, "Movie")))
       .groupBy(sessions.itemId)
       .orderBy(desc(sum(sessions.playDuration)))
@@ -140,7 +169,13 @@ async function getUserTopItemsWithEmbeddings(
         genres: items.genres,
       })
       .from(items)
-      .where(and(inArray(items.id, movieIds), isNotNull(items.embedding)));
+      .where(
+        and(
+          eq(items.serverId, serverId),
+          inArray(items.id, movieIds),
+          isNotNull(items.embedding),
+        ),
+      );
 
     return movieItems;
   };
@@ -231,17 +266,49 @@ const findSimilarItemPairs = (
   return pairs;
 };
 
+const ITEM_ID_BATCH_SIZE = 5000;
+
+/** Which of these items pass a library condition, in batches: the ids of many users don't fit one query. */
+async function getItemIdsInLibraries({
+  serverId,
+  itemIds,
+  libraryCondition,
+}: {
+  serverId: number;
+  itemIds: string[];
+  libraryCondition: SQL;
+}): Promise<Set<string>> {
+  const visible = new Set<string>();
+  for (let i = 0; i < itemIds.length; i += ITEM_ID_BATCH_SIZE) {
+    const rows = await db
+      .select({ id: items.id })
+      .from(items)
+      .where(
+        and(
+          eq(items.serverId, serverId),
+          inArray(items.id, itemIds.slice(i, i + ITEM_ID_BATCH_SIZE)),
+          libraryCondition,
+        ),
+      );
+    for (const row of rows) visible.add(row.id);
+  }
+  return visible;
+}
+
 export async function getSimilarUsers(
   serverId: string | number,
   targetUserId: string,
+  viewerUserId?: string,
 ): Promise<UserSimilarityResult> {
   "use cache";
+  cacheTag("user-analytics");
   cacheLife("days");
 
   const serverIdNum = Number(serverId);
 
   // Get exclusion settings
-  const { excludedUserIds } = await getExclusionSettings(serverIdNum);
+  const { excludedUserIds, itemLibraryExclusion } =
+    await getStatisticsExclusions(serverIdNum, viewerUserId);
 
   const allUsers = await getUsers({ serverId: serverIdNum });
 
@@ -295,6 +362,31 @@ export async function getSimilarUsers(
     }),
   );
 
+  // The names below come from everyone's plays, so the viewer only gets those of
+  // titles they can open. The scores still use everything, and are shared.
+  const visibleItemIds = itemLibraryExclusion
+    ? await getItemIdsInLibraries({
+        serverId: serverIdNum,
+        itemIds: [
+          ...new Set(
+            [
+              targetOverall,
+              targetMonth,
+              ...userEmbeddings.flatMap((entry) => [
+                entry.overall,
+                entry.month,
+              ]),
+            ].flatMap((top) => top.items.map((item) => item.id)),
+          ),
+        ],
+        libraryCondition: itemLibraryExclusion,
+      })
+    : null;
+  const onlyVisible = (list: ItemInfo[]) =>
+    visibleItemIds ? list.filter((item) => visibleItemIds.has(item.id)) : list;
+  const targetOverallItems = onlyVisible(targetOverall.items);
+  const targetMonthItems = onlyVisible(targetMonth.items);
+
   // 3. Compute similarities
   const overallMatches: SimilarUser[] = [];
   const monthMatches: SimilarUser[] = [];
@@ -307,7 +399,7 @@ export async function getSimilarUsers(
       );
 
       // Find common items
-      const commonItems = targetOverall.items
+      const commonItems = targetOverallItems
         .filter((tItem) =>
           entry.overall.items.some((uItem) => uItem.id === tItem.id),
         )
@@ -315,8 +407,8 @@ export async function getSimilarUsers(
 
       // Find similar pairs
       const similarPairs = findSimilarItemPairs(
-        targetOverall.items,
-        entry.overall.items,
+        targetOverallItems,
+        onlyVisible(entry.overall.items),
       );
 
       overallMatches.push({
@@ -334,7 +426,7 @@ export async function getSimilarUsers(
       );
 
       // Find common items
-      const commonItems = targetMonth.items
+      const commonItems = targetMonthItems
         .filter((tItem) =>
           entry.month.items.some((uItem) => uItem.id === tItem.id),
         )
@@ -342,8 +434,8 @@ export async function getSimilarUsers(
 
       // Find similar pairs
       const similarPairs = findSimilarItemPairs(
-        targetMonth.items,
-        entry.month.items,
+        targetMonthItems,
+        onlyVisible(entry.month.items),
       );
 
       monthMatches.push({

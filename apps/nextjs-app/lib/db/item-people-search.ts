@@ -1,6 +1,7 @@
 import { db, itemPeople, items, people } from "@streamystats/database";
-import type { Item } from "@streamystats/database/schema";
 import { and, desc, eq, ilike, inArray, isNull, or } from "drizzle-orm";
+import { getStatisticsExclusions } from "./exclusions";
+import { type ItemSummary, itemSummaryColumns } from "./row-columns";
 
 export interface ItemPeopleSearchCredit {
   personId: string;
@@ -10,11 +11,11 @@ export interface ItemPeopleSearchCredit {
 }
 
 interface ItemPeopleSearchRow extends ItemPeopleSearchCredit {
-  item: Item;
+  item: ItemSummary;
 }
 
 export interface ItemPeopleSearchResult {
-  item: Item;
+  item: ItemSummary;
   credits: ItemPeopleSearchCredit[];
 }
 
@@ -71,12 +72,14 @@ export async function findItemsByPerson({
   creditType,
   type,
   limit,
+  viewerUserId,
 }: {
   serverId: number;
   personNames: string[];
   creditType: "Actor" | "Director" | "Writer" | "Producer" | "all";
   type: SearchItemType;
   limit: number;
+  viewerUserId?: string;
 }): Promise<ItemPeopleSearchResult[]> {
   const normalizedNames = personNames
     .map((name) => name.trim())
@@ -86,12 +89,17 @@ export async function findItemsByPerson({
     return [];
   }
 
+  const { itemLibraryExclusion } = await getStatisticsExclusions(
+    serverId,
+    viewerUserId,
+  );
   const conditions = [
     eq(itemPeople.serverId, serverId),
     eq(people.serverId, serverId),
     eq(items.serverId, serverId),
     or(...normalizedNames.map((name) => ilike(people.name, `%${name}%`))),
     isNull(items.deletedAt),
+    itemLibraryExclusion,
   ];
 
   if (creditType !== "all") {
@@ -105,7 +113,7 @@ export async function findItemsByPerson({
 
   const rows = await db
     .select({
-      item: items,
+      item: itemSummaryColumns,
       personId: people.id,
       personName: people.name,
       creditType: itemPeople.type,
@@ -119,7 +127,13 @@ export async function findItemsByPerson({
         eq(itemPeople.serverId, people.serverId),
       ),
     )
-    .innerJoin(items, eq(itemPeople.itemId, items.id))
+    .innerJoin(
+      items,
+      and(
+        eq(itemPeople.itemId, items.id),
+        eq(itemPeople.serverId, items.serverId),
+      ),
+    )
     .where(and(...conditions))
     .orderBy(desc(items.communityRating), items.name, itemPeople.sortOrder);
 
@@ -131,18 +145,25 @@ export async function findItemsByCharacter({
   characterName,
   type,
   limit,
+  viewerUserId,
 }: {
   serverId: number;
   characterName: string;
   type: SearchItemType;
   limit: number;
+  viewerUserId?: string;
 }): Promise<ItemPeopleSearchResult[]> {
+  const { itemLibraryExclusion } = await getStatisticsExclusions(
+    serverId,
+    viewerUserId,
+  );
   const conditions = [
     eq(itemPeople.serverId, serverId),
     eq(itemPeople.type, "Actor"),
     eq(items.serverId, serverId),
     ilike(itemPeople.role, `%${characterName}%`),
     isNull(items.deletedAt),
+    itemLibraryExclusion,
   ];
 
   if (type !== "all") {
@@ -153,7 +174,7 @@ export async function findItemsByCharacter({
 
   const rows = await db
     .select({
-      item: items,
+      item: itemSummaryColumns,
       personId: people.id,
       personName: people.name,
       creditType: itemPeople.type,
@@ -167,7 +188,13 @@ export async function findItemsByCharacter({
         eq(itemPeople.serverId, people.serverId),
       ),
     )
-    .innerJoin(items, eq(itemPeople.itemId, items.id))
+    .innerJoin(
+      items,
+      and(
+        eq(itemPeople.itemId, items.id),
+        eq(itemPeople.serverId, items.serverId),
+      ),
+    )
     .where(and(...conditions))
     .orderBy(desc(items.communityRating), items.name, itemPeople.sortOrder)
     .limit(getExpandedRowLimit(limit));
